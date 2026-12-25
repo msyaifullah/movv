@@ -98,6 +98,10 @@ pub struct Dir {
     /// Display names of members, as the owner knows them. Only used for showing names.
     #[serde(default)]
     pub member_names: BTreeMap<String, String>,
+    /// Devices that could edit and have since been removed or made viewers. Their earlier files
+    /// may still be passed on by the owner (they were accepted while they could edit).
+    #[serde(default)]
+    pub former: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -223,6 +227,95 @@ impl BlobReader {
     }
 }
 
+/// A file being added (see `Vault::prepare_add`). `run` does the slow encryption and needs no vault.
+pub struct AddJob {
+    id: String,
+    key: Key,
+    tmp: PathBuf,
+    dir: String,
+    folder: String,
+    name: String,
+    src: PathBuf,
+    limit: u64,
+}
+
+/// An added file, encrypted and ready for `Vault::commit_add`.
+pub struct AddReady {
+    job: AddJob,
+    size: u64,
+    hash: String,
+}
+
+impl AddJob {
+    pub fn run(self) -> Result<AddReady> {
+        let res = (|| -> Result<(u64, String)> {
+            let mut src = File::open(&self.src).with_context(|| format!("can't open {}", self.src.display()))?;
+            let size = src.metadata()?.len();
+            ensure!(size <= self.limit, "file is larger than the allowed limit");
+            let aad = crypto::blob_aad(crypto::BLOB_V2, &self.id, size)?;
+            let mut cw = crypto::ChunkWriter::create(&self.key, &aad, size, BufWriter::new(private_file(&self.tmp)?))?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = Zeroizing::new(vec![0u8; 256 * 1024]);
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                // Fails if the file grows while it's being read.
+                cw.write(&buf[..n]).context("the file changed while it was being added")?;
+            }
+            // Fails if it shrank.
+            cw.finish().context("the file changed while it was being added")?.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
+            Ok((size, hasher.finalize().to_hex().to_string()))
+        })();
+        match res {
+            Ok((size, hash)) => Ok(AddReady { job: self, size, hash }),
+            Err(e) => {
+                let _ = fs::remove_file(&self.tmp);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// What `receive_check` decided about an offered file version.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Check {
+    Skip,
+    Fresh,
+    /// Resume after this many chunks (after re-encrypting them under a new key).
+    Resume(u64),
+}
+
+/// A pending re-encryption of an unfinished transfer (see `Vault::rekey_plan`).
+pub struct RekeyPlan {
+    old: Key,
+    new: Key,
+    aad: Vec<u8>,
+    recv: PathBuf,
+    tmp: PathBuf,
+    done: u64,
+    size: u64,
+    version: u64,
+}
+
+impl RekeyPlan {
+    /// The slow part: check and re-encrypt the received chunks into a new temporary file.
+    pub fn run(&self) -> Result<()> {
+        let res = (|| -> Result<()> {
+            let r = BufReader::new(File::open(&self.recv)?);
+            let w = crypto::rekey_chunks(&self.old, &self.new, &self.aad, r, self.done, self.size, BufWriter::new(private_file(&self.tmp)?))?;
+            w.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+        res
+    }
+}
+
 /// An unfinished incoming transfer, kept so it can resume.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Partial {
@@ -314,6 +407,8 @@ pub enum Outgoing {
     DirGone { peer: String, dir: String, name: String },
     /// From a member to the owner: I left this directory.
     Leave { peer: String, dir: String },
+    /// Files (and maybe a folder) deleted from a shared directory, for everyone.
+    Removal { peer: String, removal: Removal },
 }
 
 impl Outgoing {
@@ -323,7 +418,8 @@ impl Outgoing {
             | Outgoing::File { peer, .. }
             | Outgoing::Receipt { peer, .. }
             | Outgoing::DirGone { peer, .. }
-            | Outgoing::Leave { peer, .. } => peer,
+            | Outgoing::Leave { peer, .. }
+            | Outgoing::Removal { peer, .. } => peer,
         }
     }
 }
@@ -345,6 +441,46 @@ pub struct Receipt {
     pub at: u64,
     pub sig: String,
 }
+
+/// "These file versions (and this folder) were deleted from a shared directory", signed by the
+/// owner or editor who deleted them, so the owner can pass it on without being able to fake one.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Removal {
+    pub dir: String,
+    /// (file id, version deleted). Only that version or older is removed; a newer edit wins.
+    pub files: Vec<(String, u64)>,
+    /// A folder deleted with everything in it, or "" when only files were deleted.
+    pub folder: String,
+    pub by: String,
+    pub at: u64,
+    pub sig: String,
+}
+
+pub fn removal_digest(dir: &str, files: &[(String, u64)], folder: &str, by: &str, at: u64) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("movv removal signature v1");
+    for part in [dir, folder, by] {
+        h.update(&(part.len() as u32).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    h.update(&(files.len() as u32).to_be_bytes());
+    for (id, v) in files {
+        h.update(&(id.len() as u32).to_be_bytes());
+        h.update(id.as_bytes());
+        h.update(&v.to_be_bytes());
+    }
+    h.update(&at.to_be_bytes());
+    *h.finalize().as_bytes()
+}
+
+/// A deleted file version, remembered for a while so an older copy can't bring it back.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Tombstone {
+    pub dir: String,
+    pub version: u64,
+    pub at: u64,
+}
+
+const TOMBSTONE_DAYS: u64 = 90;
 
 pub fn receipt_digest(file: &str, dir: &str, kind: ReceiptKind, by: &str, at: u64) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key("movv receipt signature v1");
@@ -437,6 +573,9 @@ pub struct State {
     /// Shared directories this device left, until the owner has been told (no quiet re-joining).
     #[serde(default)]
     pub left_dirs: BTreeMap<String, u64>,
+    /// Recently deleted shared files (file id → what was deleted), see `Tombstone`.
+    #[serde(default)]
+    pub deleted: BTreeMap<String, Tombstone>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -576,6 +715,64 @@ fn private_file(p: &Path) -> Result<File> {
     Ok(o.open(p)?)
 }
 
+/// The files and empty folders of a folder on this computer, as they'll be laid out in the vault
+/// under `folder`. Symbolic links are skipped. Reads only the local disk; no vault needed.
+pub struct TreePlan {
+    pub files: Vec<(String, PathBuf)>,
+    pub empty: Vec<String>,
+}
+
+pub fn plan_tree(folder: &str, root: &Path) -> Result<TreePlan> {
+    let base = valid_name(&root.file_name().ok_or_else(|| anyhow!("not a folder"))?.to_string_lossy())?;
+    let top = join_folder(&valid_folder(folder)?, &base);
+    let mut stack = vec![(root.to_path_buf(), top)];
+    let mut plan = TreePlan { files: Vec::new(), empty: Vec::new() };
+    while let Some((path, into)) = stack.pop() {
+        let mut entries: Vec<_> = fs::read_dir(&path)?.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        if entries.is_empty() {
+            plan.empty.push(into.clone());
+        }
+        for e in entries {
+            let meta = fs::symlink_metadata(e.path())?;
+            let Ok(name) = valid_name(&e.file_name().to_string_lossy()) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            } else if meta.is_dir() {
+                stack.push((e.path(), join_folder(&into, &name)));
+            } else if meta.is_file() {
+                ensure!(plan.files.len() < 10_000, "that folder has more than 10,000 files");
+                plan.files.push((into.clone(), e.path()));
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Decrypt a stored file to `out` through a new temporary file next to it. No vault needed.
+pub fn export_to(blob: &BlobReader, out: &Path) -> Result<()> {
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let base = out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = parent.join(format!(".{base}.{}.movv-tmp", hex::encode(crypto::random_bytes::<6>())));
+    write_export(blob, &tmp, out)
+}
+
+fn write_export(blob: &BlobReader, tmp: &Path, out: &Path) -> Result<()> {
+    let res = new_private_file(tmp).and_then(|f| {
+        let mut w = BufWriter::new(f);
+        let n = blob.read_from(0, &mut w)?;
+        ensure!(n == blob.size, "stored file has the wrong size");
+        w.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
+        Ok(())
+    });
+    if let Err(e) = res {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    fs::rename(tmp, out)?;
+    Ok(())
+}
+
 /// Create a file that must not exist yet, readable only by this user.
 fn new_private_file(p: &Path) -> Result<File> {
     let mut o = OpenOptions::new();
@@ -675,7 +872,7 @@ impl Vault {
         let main_dir = hex::encode(crypto::random_bytes::<16>());
         dirs.insert(
             main_dir.clone(),
-            Dir { name: PERSONAL_DIR_NAME.into(), kind: DirKind::Personal, owner: me, members, created: now(), folders: BTreeSet::new(), member_names: BTreeMap::new() },
+            Dir { name: PERSONAL_DIR_NAME.into(), kind: DirKind::Personal, owner: me, members, created: now(), folders: BTreeSet::new(), member_names: BTreeMap::new(), former: BTreeSet::new() },
         );
         let state = State {
             identity: hex::encode(secret.to_bytes()).into(),
@@ -692,6 +889,7 @@ impl Vault {
             notice_seq: 0,
             receipts_sent: BTreeMap::new(),
             left_dirs: BTreeMap::new(),
+            deleted: BTreeMap::new(),
         };
         let mut v = Vault { home: home.to_path_buf(), key: data_key, state, _lock: lock, on_notice: None };
         write_header(home, &header)?;
@@ -916,7 +1114,32 @@ impl Vault {
         let name = valid_name(name).unwrap_or_else(|_| "Unnamed device".into());
         self.state.devices.insert(id.to_string(), Device { name: name.clone(), trusted_since: now() });
         self.audit("device_trusted", format!("{name} ({})", short(id)))?;
+        self.resend_to(id);
         self.save()
+    }
+
+    /// After pairing (again) with a device, send it what it may have missed: for directories this
+    /// device owns, the membership and every file; for directories it owns, the files this device
+    /// wrote. Versions it already has are skipped on its side, so this is cheap.
+    fn resend_to(&mut self, peer: &str) {
+        let me = self.me();
+        let dirs: Vec<(String, String)> = self
+            .state
+            .dirs
+            .iter()
+            .filter(|(_, d)| d.kind == DirKind::Shared && d.members.contains_key(peer) && d.members.contains_key(&me))
+            .map(|(k, d)| (k.clone(), d.owner.clone()))
+            .collect();
+        for (dir, owner) in dirs {
+            if owner == me {
+                self.queue(Outgoing::Invite { peer: peer.to_string(), dir: dir.clone() });
+            }
+            let files: Vec<String> =
+                self.state.files.iter().filter(|(_, f)| f.dir == dir && (owner == me || (owner == peer && f.author == me))).map(|(k, _)| k.clone()).collect();
+            for f in files {
+                self.queue(Outgoing::File { peer: peer.to_string(), file: f });
+            }
+        }
     }
 
     pub fn untrust(&mut self, id: &str) -> Result<()> {
@@ -963,7 +1186,7 @@ impl Vault {
         let mut members = BTreeMap::new();
         members.insert(me.clone(), Role::Owner);
         // A new directory is personal until its owner shares it with someone.
-        self.state.dirs.insert(id.clone(), Dir { name: name.clone(), kind: DirKind::Personal, owner: me, members, created: now(), folders: BTreeSet::new(), member_names: BTreeMap::new() });
+        self.state.dirs.insert(id.clone(), Dir { name: name.clone(), kind: DirKind::Personal, owner: me, members, created: now(), folders: BTreeSet::new(), member_names: BTreeMap::new(), former: BTreeSet::new() });
         self.audit("directory_created", name)?;
         self.save()?;
         Ok(id)
@@ -988,6 +1211,7 @@ impl Vault {
     fn queue(&mut self, item: Outgoing) {
         if !self.state.outbox.contains(&item) {
             self.state.outbox.push(item);
+            crate::net::kick();
         }
     }
 
@@ -1006,6 +1230,12 @@ impl Vault {
         let d = self.state.dirs.get_mut(dir).unwrap();
         let first_share = d.kind == DirKind::Personal;
         d.kind = DirKind::Shared;
+        if d.members.get(device).is_some_and(|r| r.can_write()) && !role.can_write() {
+            d.former.insert(device.to_string());
+        }
+        if role.can_write() {
+            d.former.remove(device);
+        }
         d.members.insert(device.to_string(), role);
         if first_share {
             let dname = d.name.clone();
@@ -1026,6 +1256,9 @@ impl Vault {
         ensure!(device != self.me(), "the owner can't be removed");
         let removed = self.state.dirs.get_mut(dir).unwrap().members.remove(device);
         ensure!(removed.is_some(), "that device is not a member");
+        if removed.is_some_and(|r| r.can_write()) {
+            self.state.dirs.get_mut(dir).unwrap().former.insert(device.to_string());
+        }
         self.state.outbox.retain(|o| !(o.peer() == device && matches!(o, Outgoing::File { .. })));
         self.queue_invite_to_all(dir);
         self.queue(Outgoing::Invite { peer: device.to_string(), dir: dir.to_string() });
@@ -1036,7 +1269,7 @@ impl Vault {
 
     /// Apply a directory update received from `sender`. Only the directory's owner may send one.
     pub fn apply_invite(&mut self, sender: &str, dir_id: &str, name: &str, owner: &str, members: BTreeMap<String, Role>) -> Result<()> {
-        self.apply_invite_named(sender, dir_id, name, owner, members, BTreeMap::new(), BTreeSet::new())
+        self.apply_invite_named(sender, dir_id, name, owner, members, BTreeMap::new(), BTreeSet::new(), BTreeSet::new())
     }
 
     /// Names of a directory's members, as this device would show them (for sending to members).
@@ -1063,6 +1296,7 @@ impl Vault {
         members: BTreeMap<String, Role>,
         names: BTreeMap<String, String>,
         folders: BTreeSet<String>,
+        former: BTreeSet<String>,
     ) -> Result<()> {
         ensure!(sender == owner, "directory updates must come from its owner");
         ensure!(members.get(owner) == Some(&Role::Owner), "invalid membership list");
@@ -1103,6 +1337,7 @@ impl Vault {
             }
         }
         let folders = folders_here;
+        let former: BTreeSet<String> = former.into_iter().filter(|m| m.parse::<PublicKey>().is_ok() && !members.contains_key(m)).take(1024).collect();
         let created = self.state.dirs.get(dir_id).map(|d| d.created).unwrap_or_else(now);
         let member_names: BTreeMap<String, String> = names
             .into_iter()
@@ -1111,7 +1346,7 @@ impl Vault {
             .collect();
         self.state.dirs.insert(
             dir_id.to_string(),
-            Dir { name: name.clone(), kind: DirKind::Shared, owner: owner.to_string(), members, created, folders, member_names },
+            Dir { name: name.clone(), kind: DirKind::Shared, owner: owner.to_string(), members, created, folders, member_names, former },
         );
         let ev = if is_new { "directory_joined" } else { "directory_updated" };
         self.audit(ev, format!("{name} from {}", self.device_label(sender)))?;
@@ -1169,13 +1404,24 @@ impl Vault {
         let folder = valid_folder(folder)?;
         ensure!(!folder.is_empty(), "choose a folder");
         let inside = |f: &str| f == folder || f.starts_with(&format!("{folder}/"));
-        let ids: Vec<String> = self.state.files.iter().filter(|(_, f)| f.dir == dir && inside(&f.folder)).map(|(k, _)| k.clone()).collect();
+        let gone: Vec<(String, u64)> =
+            self.state.files.iter().filter(|(_, f)| f.dir == dir && inside(&f.folder)).map(|(k, f)| (k.clone(), f.version)).collect();
+        let ids: Vec<String> = gone.iter().map(|(k, _)| k.clone()).collect();
         for id in &ids {
             self.delete_file_inner(id)?;
         }
         self.state.dirs.get_mut(dir).ok_or_else(|| anyhow!("unknown directory"))?.folders.retain(|f| !inside(f));
         let dname = self.state.dirs[dir].name.clone();
-        self.audit("folder_deleted", format!("{folder} in {dname} with {} file(s) (this device only)", ids.len()))?;
+        if self.deletes_for_everyone(dir) {
+            for (id, v) in &gone {
+                self.remember_deleted(id, dir, *v);
+            }
+            let r = self.make_removal(dir, gone, &folder);
+            let n = self.queue_removal(dir, r, &[]);
+            self.audit("folder_deleted", format!("{folder} in {dname} with {} file(s), for everyone ({n} device(s) to tell)", ids.len()))?;
+        } else {
+            self.audit("folder_deleted", format!("{folder} in {dname} with {} file(s) (this device only)", ids.len()))?;
+        }
         self.save()?;
         Ok(ids.len())
     }
@@ -1270,6 +1516,10 @@ impl Vault {
         ensure!(!self.folders(dir).contains(&folder), "that folder already exists");
         self.state.dirs.get_mut(dir).ok_or_else(|| anyhow!("unknown directory"))?.folders.insert(folder.clone());
         let dname = self.state.dirs[dir].name.clone();
+        // The owner's folder list goes out with directory updates, so members see it (empty too).
+        if self.state.dirs[dir].kind == DirKind::Shared && self.state.dirs[dir].owner == self.me() {
+            self.queue_invite_to_all(dir);
+        }
         self.audit("folder_created", format!("{folder} in {dname}"))?;
         Ok(folder)
     }
@@ -1315,48 +1565,50 @@ impl Vault {
 
     /// Encrypt a local file into the vault, in `folder` ("" for the top level).
     pub fn add_file(&mut self, dir: &str, folder: &str, path: &Path) -> Result<String> {
+        let job = self.prepare_add(dir, folder, path)?;
+        let ready = job.run()?;
+        self.commit_add(ready)
+    }
+
+    /// First step of adding a file: checks, and a new id, key and temporary name. Quick.
+    pub fn prepare_add(&self, dir: &str, folder: &str, path: &Path) -> Result<AddJob> {
         self.require_write(dir)?;
         let folder = valid_folder(folder)?;
         let name = valid_name(&path.file_name().ok_or_else(|| anyhow!("not a file"))?.to_string_lossy())?;
         ensure!(self.find_file(dir, &folder, &name).is_err(), "a file named '{name}' already exists there");
         let id = hex::encode(crypto::random_bytes::<16>());
-        let key = crypto::random_key();
-        let mut src = File::open(path).with_context(|| format!("can't open {}", path.display()))?;
-        let size = src.metadata()?.len();
-        ensure!(size <= self.state.settings.max_file_bytes, "file is larger than the allowed limit");
-        let tmp = self.blob_path(&format!("{id}.part"));
-        let res = (|| -> Result<String> {
-            let aad = crypto::blob_aad(crypto::BLOB_V2, &id, size)?;
-            let mut cw = crypto::ChunkWriter::create(&key, &aad, size, BufWriter::new(private_file(&tmp)?))?;
-            let mut hasher = blake3::Hasher::new();
-            let mut buf = Zeroizing::new(vec![0u8; 256 * 1024]);
-            loop {
-                let n = src.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-                // Fails if the file grows while it's being read.
-                cw.write(&buf[..n]).context("the file changed while it was being added")?;
-            }
-            // Fails if it shrank.
-            cw.finish().context("the file changed while it was being added")?.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
-            Ok(hasher.finalize().to_hex().to_string())
+        Ok(AddJob {
+            tmp: self.blob_path(&format!("{id}.part")),
+            id,
+            key: crypto::random_key(),
+            dir: dir.to_string(),
+            folder,
+            name,
+            src: path.to_path_buf(),
+            limit: self.state.settings.max_file_bytes,
+        })
+    }
+
+    /// Last step of adding a file: put the encrypted copy in place and record it. Quick.
+    pub fn commit_add(&mut self, ready: AddReady) -> Result<String> {
+        let AddReady { job, size, hash } = ready;
+        let res = (|| -> Result<()> {
+            self.require_write(&job.dir)?;
+            ensure!(self.find_file(&job.dir, &job.folder, &job.name).is_err(), "a file named '{}' already exists there", job.name);
+            fs::rename(&job.tmp, self.blob_path(&job.id))?;
+            Ok(())
         })();
-        let hash = match res {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-        fs::rename(&tmp, self.blob_path(&id))?;
-        let meta = self.new_meta(dir, &folder, &name, size, hash, hex::encode(key.as_ref()));
+        if let Err(e) = res {
+            let _ = fs::remove_file(&job.tmp);
+            return Err(e);
+        }
+        let id = job.id.clone();
+        let meta = self.new_meta(&job.dir, &job.folder, &job.name, size, hash, hex::encode(job.key.as_ref()));
         self.state.files.insert(id.clone(), meta);
         self.stamp_mine(&id)?;
-        let dname = self.state.dirs[dir].name.clone();
-        self.queue_file_to_members(dir, &id, &[]);
-        self.audit("file_added", format!("{} ({size} bytes) to {dname}", join_folder(&folder, &name)))?;
+        let dname = self.state.dirs[&job.dir].name.clone();
+        self.queue_file_to_members(&job.dir, &id, &[]);
+        self.audit("file_added", format!("{} ({size} bytes) to {dname}", join_folder(&job.folder, &job.name)))?;
         self.save()?;
         Ok(id)
     }
@@ -1364,34 +1616,30 @@ impl Vault {
     /// Add a whole folder from this computer, keeping its structure. Symbolic links are skipped.
     pub fn add_tree(&mut self, dir: &str, folder: &str, root: &Path) -> Result<usize> {
         self.require_write(dir)?;
-        let base = valid_name(&root.file_name().ok_or_else(|| anyhow!("not a folder"))?.to_string_lossy())?;
-        let top = join_folder(&valid_folder(folder)?, &base);
-        let mut stack = vec![(root.to_path_buf(), top.clone())];
+        let plan = plan_tree(folder, root)?;
         let mut n = 0;
-        while let Some((path, into)) = stack.pop() {
-            let mut entries: Vec<_> = fs::read_dir(&path)?.flatten().collect();
-            entries.sort_by_key(|e| e.file_name());
-            if entries.is_empty() {
-                self.state.dirs.get_mut(dir).unwrap().folders.insert(into.clone());
-            }
-            for e in entries {
-                let meta = fs::symlink_metadata(e.path())?;
-                let Ok(name) = valid_name(&e.file_name().to_string_lossy()) else { continue };
-                if meta.file_type().is_symlink() {
-                    continue;
-                } else if meta.is_dir() {
-                    stack.push((e.path(), join_folder(&into, &name)));
-                } else if meta.is_file() {
-                    ensure!(n < 10_000, "that folder has more than 10,000 files");
-                    if self.find_file(dir, &into, &name).is_err() {
-                        self.add_file(dir, &into, &e.path())?;
-                        n += 1;
-                    }
-                }
+        for (into, path) in &plan.files {
+            let name = path.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            if self.find_file(dir, into, &name).is_err() {
+                self.add_file(dir, into, path)?;
+                n += 1;
             }
         }
-        self.save()?;
+        self.add_folders(dir, &plan.empty)?;
         Ok(n)
+    }
+
+    /// Record (possibly empty) folders in a directory.
+    pub fn add_folders(&mut self, dir: &str, folders: &[String]) -> Result<()> {
+        self.require_write(dir)?;
+        let d = self.state.dirs.get_mut(dir).ok_or_else(|| anyhow!("unknown directory"))?;
+        for f in folders {
+            d.folders.insert(f.clone());
+        }
+        if !folders.is_empty() && self.state.dirs[dir].kind == DirKind::Shared && self.state.dirs[dir].owner == self.me() {
+            self.queue_invite_to_all(dir);
+        }
+        self.save()
     }
 
     /// Queue a file for every member of a shared directory that this device has paired with.
@@ -1636,15 +1884,36 @@ impl Vault {
     /// First step of receiving: check everything about the offered version before any data flows,
     /// and say where to start (0, or further in when resuming an interrupted transfer).
     pub fn receive_begin(&mut self, sender: &str, inc: &Incoming) -> Result<Begin> {
+        match self.receive_check(sender, inc)? {
+            Check::Skip => Ok(Begin::Skip),
+            Check::Fresh => self.receive_fresh(inc),
+            Check::Resume(done) => {
+                let plan = self.rekey_plan(inc, done)?;
+                match plan.run() {
+                    Ok(()) => self.rekey_commit(inc, plan),
+                    Err(_) => self.receive_fresh(inc),
+                }
+            }
+        }
+    }
+
+    /// The checks of `receive_begin`, without the slow part: says whether to skip, start fresh,
+    /// or resume after `done` chunks. The network code runs the re-encryption for a resume
+    /// (`rekey_plan` → `RekeyPlan::run` → `rekey_commit`) without holding the vault.
+    pub fn receive_check(&mut self, sender: &str, inc: &Incoming) -> Result<Check> {
         ensure!(inc.file.len() == 32 && inc.file.chars().all(|c| c.is_ascii_hexdigit()), "invalid file id");
         let d = self.state.dirs.get(&inc.dir).ok_or_else(|| anyhow!("unknown directory"))?.clone();
         ensure!(d.kind == DirKind::Shared, "invalid directory");
         valid_name(&inc.name)?;
         ensure!(valid_folder(&inc.folder)? == inc.folder, "invalid folder");
         ensure!(d.members.contains_key(&self.me()), "this device is not a member");
-        let author_role = d.members.get(&inc.author).ok_or_else(|| anyhow!("the author is not a member of that directory"))?;
-        ensure!(author_role.can_write(), "the author has view-only access");
         ensure!(sender == inc.author || sender == d.owner, "only the author or the directory owner may deliver a file");
+        // The author must be an editor here. The owner may still pass on files written by someone
+        // it has since removed or made a viewer: they were accepted while that person could edit,
+        // and the author's signature is still checked below.
+        let author_ok = d.members.get(&inc.author).is_some_and(|r| r.can_write());
+        let former_ok = sender == d.owner && d.former.contains(&inc.author);
+        ensure!(author_ok || former_ok, "the author doesn't have edit access to that directory");
         ensure!(inc.size <= self.state.settings.max_file_bytes, "file is larger than the allowed limit");
         ensure!(inc.version >= 1 && inc.blake3.len() == 64, "invalid file version");
         let author: PublicKey = inc.author.parse().map_err(|_| anyhow!("invalid author"))?;
@@ -1657,19 +1926,28 @@ impl Vault {
             // larger content hash wins on every device, so everyone ends up with the same text.
             let newer = inc.version > e.version || (inc.version == e.version && inc.blake3.as_str() > e.blake3.as_str());
             if !newer {
-                return Ok(Begin::Skip);
+                return Ok(Check::Skip);
             }
+        }
+        // Deleted here (or by a member) already: an older or equal version doesn't come back.
+        if self.state.deleted.get(&inc.file).is_some_and(|t| t.dir == inc.dir && inc.version <= t.version) {
+            return Ok(Check::Skip);
         }
         // Resume a matching unfinished transfer. The chunks already received are checked and
         // re-encrypted under a new key first, so this attempt never reuses a nonce of the last one.
-        if let Some(p) = self.state.partials.get(&inc.file).cloned()
+        if let Some(p) = self.state.partials.get(&inc.file)
             && p.version == inc.version && p.blake3 == inc.blake3 && p.size == inc.size
                 && let Ok(md) = fs::metadata(self.recv_path(&inc.file)) {
                     let done = (md.len().saturating_sub(crypto::PREFIX as u64) / crypto::SEALED_CHUNK).min(crypto::chunk_count(inc.size) - 1);
-                    if done > 0 && self.rekey_partial(inc, &p, done).is_ok() {
-                        return Ok(Begin::From(done * crypto::CHUNK as u64));
+                    if done > 0 {
+                        return Ok(Check::Resume(done));
                     }
                 }
+        Ok(Check::Fresh)
+    }
+
+    /// Start receiving from the beginning, under a new key.
+    pub fn receive_fresh(&mut self, inc: &Incoming) -> Result<Begin> {
         let _ = fs::remove_file(self.recv_path(&inc.file));
         let key = crypto::random_key();
         self.state.partials.insert(
@@ -1680,30 +1958,42 @@ impl Vault {
         Ok(Begin::From(0))
     }
 
-    /// Move the verified first `done` chunks of an unfinished transfer to a new key and prefix.
-    /// A crash at any point leaves a key and file that don't match, which the next attempt
-    /// detects and answers by starting over, never by reusing a nonce.
-    fn rekey_partial(&mut self, inc: &Incoming, p: &Partial, done: u64) -> Result<()> {
+    /// Everything needed to move the verified first `done` chunks of an unfinished transfer to a
+    /// new key and prefix, without holding the vault.
+    pub fn rekey_plan(&self, inc: &Incoming, done: u64) -> Result<RekeyPlan> {
+        let p = self.state.partials.get(&inc.file).ok_or_else(|| anyhow!("transfer was not started"))?;
         let recv = self.recv_path(&inc.file);
-        let tmp = recv.with_extension("rekey");
-        let old = p.key.bytes::<KEY_LEN>()?;
-        let new = crypto::random_key();
-        let res = (|| -> Result<()> {
-            let r = BufReader::new(File::open(&recv)?);
-            let aad = crypto::blob_aad(p.fmt, &inc.file, inc.size)?;
-            let w = crypto::rekey_chunks(&old, &new, &aad, r, done, inc.size, BufWriter::new(private_file(&tmp)?))?;
-            w.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
-            fs::rename(&tmp, &recv)?;
-            Ok(())
-        })();
-        if res.is_err() {
-            let _ = fs::remove_file(&tmp);
-            return res;
+        Ok(RekeyPlan {
+            old: p.key.bytes::<KEY_LEN>()?,
+            new: crypto::random_key(),
+            aad: crypto::blob_aad(p.fmt, &inc.file, inc.size)?,
+            tmp: recv.with_extension(format!("rekey-{}", hex::encode(crypto::random_bytes::<4>()))),
+            recv,
+            done,
+            size: inc.size,
+            version: inc.version,
+        })
+    }
+
+    /// Put a finished re-encryption in place and remember its key. A crash at any point leaves a
+    /// key and file that don't match, which the next attempt detects and answers by starting
+    /// over, never by reusing a nonce.
+    pub fn rekey_commit(&mut self, inc: &Incoming, plan: RekeyPlan) -> Result<Begin> {
+        let still = self.state.partials.get(&inc.file).is_some_and(|p| p.version == plan.version && p.size == plan.size);
+        if !still {
+            let _ = fs::remove_file(&plan.tmp);
+            return self.receive_fresh(inc);
+        }
+        if let Err(e) = fs::rename(&plan.tmp, &plan.recv) {
+            let _ = fs::remove_file(&plan.tmp);
+            let _ = e;
+            return self.receive_fresh(inc);
         }
         if let Some(e) = self.state.partials.get_mut(&inc.file) {
-            e.key = hex::encode(new.as_ref()).into();
+            e.key = hex::encode(plan.new.as_ref()).into();
         }
-        self.save()
+        self.save()?;
+        Ok(Begin::From(plan.done * crypto::CHUNK as u64))
     }
 
     /// Second step, part 1: everything needed to write the incoming data, without holding the vault.
@@ -1837,18 +2127,15 @@ impl Vault {
         let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let base = out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let tmp = parent.join(format!(".{base}.{}.movv-tmp", hex::encode(crypto::random_bytes::<6>())));
-        let res = new_private_file(&tmp).and_then(|f| {
-            let mut w = BufWriter::new(f);
-            self.read_file(id, &mut w)?;
-            w.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
-            Ok(())
-        });
-        if let Err(e) = res {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        fs::rename(&tmp, out)?;
-        let name = self.state.files[id].name.clone();
+        let blob = self.open_blob(id)?;
+        write_export(&blob, &tmp, out)?;
+        self.export_done(id, out)
+    }
+
+    /// Record a finished export (audit log and "saved" receipt). With `open_blob` and
+    /// `write_export`, the decryption itself can run without holding the vault.
+    pub fn export_done(&mut self, id: &str, out: &Path) -> Result<()> {
+        let name = self.state.files.get(id).map(|f| f.name.clone()).ok_or_else(|| anyhow!("unknown file"))?;
         self.audit("file_exported", format!("{name} to {}", out.display()))?;
         self.send_receipt(id, ReceiptKind::Saved);
         self.save()
@@ -1875,9 +2162,102 @@ impl Vault {
         let me = self.me();
         let role = self.role_of(&f.dir, &me);
         ensure!(role.is_some_and(|r| r.can_write()) || f.expires_at.is_some(), "you have view-only access");
-        let name = f.name.clone();
+        let (name, dir, version) = (f.name.clone(), f.dir.clone(), f.version);
+        let everyone = self.deletes_for_everyone(&dir);
         self.delete_file_inner(id)?;
-        self.audit("file_deleted", format!("{name} (this device only)"))?;
+        if everyone {
+            self.remember_deleted(id, &dir, version);
+            let r = self.make_removal(&dir, vec![(id.to_string(), version)], "");
+            let n = self.queue_removal(&dir, r, &[]);
+            let dname = self.state.dirs[&dir].name.clone();
+            self.audit("file_deleted", format!("{name} from {dname}, for everyone ({n} device(s) to tell)"))?;
+        } else {
+            self.audit("file_deleted", format!("{name} (this device only)"))?;
+        }
+        self.save()
+    }
+
+    /// Deleting in a shared directory you can edit removes it for every member. Viewers, and
+    /// personal directories, delete only on this device.
+    fn deletes_for_everyone(&self, dir: &str) -> bool {
+        self.state.dirs.get(dir).is_some_and(|d| d.kind == DirKind::Shared) && self.role_of(dir, &self.me()).is_some_and(|r| r.can_write())
+    }
+
+    fn remember_deleted(&mut self, id: &str, dir: &str, version: u64) {
+        let keep = self.state.deleted.get(id).map(|t| t.version).unwrap_or(0).max(version);
+        self.state.deleted.insert(id.to_string(), Tombstone { dir: dir.to_string(), version: keep, at: now() });
+    }
+
+    /// A signed record of what this device deleted from a shared directory.
+    pub fn make_removal(&self, dir: &str, files: Vec<(String, u64)>, folder: &str) -> Removal {
+        let by = self.me();
+        let at = now();
+        let digest = removal_digest(dir, &files, folder, &by, at);
+        let sig = self.secret_key().map(|k| hex::encode(k.sign(&digest).to_bytes())).unwrap_or_default();
+        Removal { dir: dir.to_string(), files, folder: folder.to_string(), by, at, sig }
+    }
+
+    /// Queue a removal for every paired member except `except`. Returns how many.
+    fn queue_removal(&mut self, dir: &str, r: Removal, except: &[&str]) -> usize {
+        let me = self.me();
+        let peers: Vec<String> = self.state.dirs.get(dir).map(|d| d.members.keys().cloned().collect()).unwrap_or_default();
+        let peers: Vec<String> = peers.into_iter().filter(|p| *p != me && *p != r.by && self.is_trusted(p) && !except.contains(&p.as_str())).collect();
+        for p in &peers {
+            self.queue(Outgoing::Removal { peer: p.clone(), removal: r.clone() });
+        }
+        peers.len()
+    }
+
+    /// Apply a removal from another device: delete those file versions (never newer ones) and the
+    /// folder, if the deleter may edit the directory.
+    pub fn receive_removal(&mut self, sender: &str, r: Removal) -> Result<()> {
+        let by: PublicKey = r.by.parse().map_err(|_| anyhow!("bad removal"))?;
+        let sig: [u8; 64] = hex::decode(&r.sig)?.try_into().map_err(|_| anyhow!("bad removal signature"))?;
+        by.verify(&removal_digest(&r.dir, &r.files, &r.folder, &r.by, r.at), &iroh::Signature::from_bytes(&sig))
+            .map_err(|_| anyhow!("removal signature is not valid"))?;
+        ensure!(r.files.len() <= 10_000, "too many files in one removal");
+        let Some(d) = self.state.dirs.get(&r.dir).cloned() else { return Ok(()) };
+        ensure!(d.kind == DirKind::Shared, "invalid directory");
+        ensure!(sender == r.by || sender == d.owner, "removals may only come from the device itself or the directory owner");
+        // The deleter must be an editor here; the owner may vouch for one it has since removed.
+        ensure!(
+            d.members.get(&r.by).is_some_and(|x| x.can_write()) || (sender == d.owner && d.former.contains(&r.by)),
+            "the device that deleted this doesn't have edit access"
+        );
+        let folder = if r.folder.is_empty() { String::new() } else { valid_folder(&r.folder)? };
+        let mut n = 0;
+        for (id, version) in &r.files {
+            let here = self.state.files.get(id).map(|f| (f.dir.clone(), f.version));
+            if let Some((fdir, v)) = here {
+                if fdir != r.dir {
+                    continue;
+                }
+                if v <= *version {
+                    self.delete_file_inner(id)?;
+                    self.state.partials.remove(id);
+                    n += 1;
+                } else {
+                    continue; // edited after the delete: the newer version stays
+                }
+            }
+            self.remember_deleted(id, &r.dir, *version);
+        }
+        if !folder.is_empty() {
+            let inside = |f: &str| f == folder || f.starts_with(&format!("{folder}/"));
+            if let Some(dd) = self.state.dirs.get_mut(&r.dir) {
+                dd.folders.retain(|f| !inside(f));
+            }
+        }
+        let who = self.person(&r.by);
+        let what = if folder.is_empty() { format!("{n} file(s)") } else { format!("folder {folder} ({n} file(s))") };
+        self.audit("removed_by_member", format!("{who} deleted {what} in {}", d.name))?;
+        if n > 0 || !folder.is_empty() {
+            self.notice("changed", format!("{who} deleted {what}"), d.name.clone(), None, Some(r.dir.clone()));
+        }
+        // As owner, pass it on to members who aren't paired with the deleter.
+        if d.owner == self.me() {
+            self.queue_removal(&r.dir, r.clone(), &[sender]);
+        }
         self.save()
     }
 
@@ -1914,6 +2294,12 @@ impl Vault {
         if !expired.is_empty() {
             self.save()?;
         }
+        // Deletions are remembered for a while, then forgotten.
+        let old = self.state.deleted.len();
+        self.state.deleted.retain(|_, x| x.at + TOMBSTONE_DAYS * 86_400 > t);
+        if self.state.deleted.len() != old {
+            self.save()?;
+        }
         // Unfinished incoming transfers are kept for resuming, but not forever.
         let stale: Vec<String> =
             self.state.partials.iter().filter(|(_, p)| p.started + self.state.settings.temp_days * 86_400 <= t).map(|(k, _)| k.clone()).collect();
@@ -1927,7 +2313,7 @@ impl Vault {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
                 let orphan_recv = n.strip_suffix(".recv").is_some_and(|id| !self.state.partials.contains_key(id));
-                if n.ends_with(".part") || n.ends_with(".rekey") || orphan_recv {
+                if n.ends_with(".part") || n.contains(".rekey") || orphan_recv {
                     let _ = fs::remove_file(e.path());
                 }
             }
@@ -2568,7 +2954,7 @@ mod tests {
             match &item {
                 Outgoing::Invite { dir, .. } => {
                     let d = from.state.dirs[dir].clone();
-                    to.apply_invite_named(&sender, dir, &d.name, &d.owner, d.members.clone(), from.member_names(dir), d.folders.clone()).unwrap();
+                    to.apply_invite_named(&sender, dir, &d.name, &d.owner, d.members.clone(), from.member_names(dir), d.folders.clone(), d.former.clone()).unwrap();
                 }
                 Outgoing::File { file, .. } => {
                     let inc = from.outgoing(file, &peer).unwrap();
@@ -2580,6 +2966,7 @@ mod tests {
                     to.receive_leave(&sender, dir).unwrap();
                     from.state.left_dirs.remove(dir);
                 }
+                Outgoing::Removal { removal, .. } => to.receive_removal(&sender, removal.clone()).unwrap(),
                 _ => {}
             }
             from.state.outbox.retain(|o| o != &item);
@@ -2592,6 +2979,107 @@ mod tests {
         out.extend(v.state.files.values().filter(|f| f.dir == dir).map(|f| join_folder(&f.folder, &f.name)));
         out.sort();
         out
+    }
+
+    /// An owner and `n` members, all paired with the owner, sharing one directory as editors.
+    fn group(n: usize) -> (Vec<tempfile::TempDir>, Vault, Vec<Vault>, String) {
+        let dirs: Vec<_> = (0..=n).map(|_| tempfile::tempdir().unwrap()).collect();
+        let mut owner = Vault::init(dirs[0].path(), PW, "Owner").unwrap();
+        let mut members: Vec<Vault> = (1..=n).map(|i| Vault::init(dirs[i].path(), PW, &format!("M{i}")).unwrap()).collect();
+        let dir = owner.create_dir("Team").unwrap();
+        for m in members.iter_mut() {
+            owner.trust(&m.me(), "M").unwrap();
+            m.trust(&owner.me(), "Owner").unwrap();
+            owner.add_member(&dir, &m.me(), Role::Editor).unwrap();
+        }
+        for m in members.iter_mut() {
+            pump(&mut owner, m);
+        }
+        (dirs, owner, members, dir)
+    }
+
+    #[test]
+    fn files_by_a_removed_author_still_reach_new_members() {
+        let (_d, mut owner, mut ms, dir) = group(2);
+        let (a, c) = (ms[0].me(), ms[1].me());
+        // C hasn't joined yet in this story: take C out first.
+        owner.remove_member(&dir, &c).unwrap();
+        pump(&mut owner, &mut ms[1]);
+        // A adds a file; the owner gets it.
+        ms[0].create_text_file(&dir, "", "notes.txt", "from A").unwrap();
+        let (left, right) = ms.split_at_mut(1);
+        let _ = right;
+        pump(&mut left[0], &mut owner);
+        assert_eq!(owner.state.files.values().filter(|f| f.dir == dir).count(), 1);
+        // A is removed; later C (re)joins. C must still get A's file through the owner.
+        owner.remove_member(&dir, &a).unwrap();
+        owner.add_member(&dir, &c, Role::Editor).unwrap();
+        pump(&mut owner, &mut ms[1]);
+        assert_eq!(tree(&ms[1], &dir), vec!["notes.txt"]);
+    }
+
+    #[test]
+    fn pairing_again_resends_what_the_device_missed() {
+        let (_d, mut owner, mut ms, dir) = group(1);
+        let m = ms[0].me();
+        owner.untrust(&m).unwrap();
+        owner.create_text_file(&dir, "Docs", "missed.txt", "while unpaired").unwrap();
+        assert!(!owner.state.outbox.iter().any(|o| o.peer() == m), "nothing queued for an untrusted device");
+        owner.trust(&m, "M").unwrap();
+        pump(&mut owner, &mut ms[0]);
+        assert_eq!(tree(&ms[0], &dir), vec!["Docs/", "Docs/missed.txt"]);
+    }
+
+    #[test]
+    fn deletes_sync_to_every_member_and_dont_come_back() {
+        let (_d, mut owner, mut ms, dir) = group(2);
+        let f = owner.create_text_file(&dir, "", "old.txt", "v1").unwrap();
+        owner.create_text_file(&dir, "a/b", "deep.txt", "x").unwrap();
+        owner.create_folder(&dir, "a/empty").unwrap();
+        owner.create_text_file(&dir, "", "keep.txt", "k").unwrap();
+        for m in ms.iter_mut() {
+            pump(&mut owner, m);
+        }
+        let stale = owner.outgoing(&f, &ms[0].me()).unwrap();
+        let mut stale_data = Vec::new();
+        owner.read_file(&f, &mut stale_data).unwrap();
+
+        // The owner deletes a file: every member loses it.
+        owner.delete_file(&f).unwrap();
+        for m in ms.iter_mut() {
+            pump(&mut owner, m);
+        }
+        for m in &ms {
+            assert!(!m.state.files.contains_key(&f), "deleted on members too");
+        }
+        // A late, older copy (say, a slow relay) doesn't bring it back.
+        assert!(!ms[0].receive_file(&owner.me(), &stale, &stale_data[..]).unwrap());
+        assert!(!ms[0].state.files.contains_key(&f));
+
+        // A member (editor) deletes a folder: the owner and the other member lose it too.
+        ms[0].delete_folder(&dir, "a").unwrap();
+        let (m0, m1) = ms.split_at_mut(1);
+        pump(&mut m0[0], &mut owner);
+        pump(&mut owner, &mut m1[0]);
+        assert_eq!(tree(&owner, &dir), vec!["keep.txt"]);
+        assert_eq!(tree(&m1[0], &dir), vec!["keep.txt"]);
+        assert_eq!(tree(&m0[0], &dir), vec!["keep.txt"]);
+    }
+
+    #[test]
+    fn viewers_and_temporary_copies_delete_only_locally() {
+        let (_d, mut owner, mut ms, dir) = group(1);
+        let m = ms[0].me();
+        owner.add_member(&dir, &m, Role::Viewer).unwrap();
+        let f = owner.create_text_file(&dir, "", "a.txt", "x").unwrap();
+        pump(&mut owner, &mut ms[0]);
+        ms[0].delete_file(&f).unwrap();
+        assert!(!ms[0].state.outbox.iter().any(|o| matches!(o, Outgoing::Removal { .. })), "a viewer's delete stays on its device");
+        assert!(owner.state.files.contains_key(&f));
+        // A forged removal from the viewer is refused by the owner.
+        let r = ms[0].make_removal(&dir, vec![(f.clone(), 1)], "");
+        assert!(owner.receive_removal(&m, r).is_err());
+        assert!(owner.state.files.contains_key(&f));
     }
 
     #[test]
@@ -2622,6 +3110,10 @@ mod tests {
         owner.add_member(&dir, &mi, Role::Editor).unwrap();
         pump(&mut owner, &mut member);
         assert_eq!(tree(&member, &dir), expect, "sharing again restores the same structure");
+        // A folder the owner makes later reaches the member too, even while empty.
+        owner.create_folder(&dir, "directoryA/sub3").unwrap();
+        pump(&mut owner, &mut member);
+        assert!(member.folders(&dir).contains("directoryA/sub3"));
     }
 
     #[test]

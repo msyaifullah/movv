@@ -16,7 +16,7 @@ AID=$(A id); BID=$(B id)
 step "pairing refused when B has not opened pairing"
 (B serve > $T/b0.log 2>&1 &) ; sleep 4
 echo 000000 | timeout 60 env MOVV_HOME=$T/a $M pair $BID 2>&1 | tail -1
-pkill -INT -f "movv serve"; while pgrep -f "movv serve" >/dev/null; do sleep 0.2; done
+pkill -INT -f "release/movv serve"; while pgrep -f "release/movv serve" >/dev/null; do sleep 0.2; done
 
 step "B opens pairing; A tries a wrong code, then the right one"
 (B serve --pairing > $T/b1.log 2>&1 &) ; sleep 4
@@ -37,7 +37,7 @@ A mkdir Family | head -1
 A share Family "Priya's laptop" --role editor | head -1
 A put Family $T/photo.jpg
 A sync
-pkill -INT -f "movv serve"; while pgrep -f "movv serve" >/dev/null; do sleep 0.2; done
+pkill -INT -f "release/movv serve"; while pgrep -f "release/movv serve" >/dev/null; do sleep 0.2; done
 
 step "B sees the shared directory and a temporary copy"
 B dirs
@@ -56,12 +56,12 @@ step "shared .env: A creates it, B edits it, A gets the edit"
 (B serve > $T/b2.log 2>&1 &) ; sleep 4
 printf 'DATABASE_URL=postgres://db\nAPI_KEY=abc123\n' | A write Family .env
 A sync | tail -1
-pkill -INT -f "movv serve"; while pgrep -f "movv serve" >/dev/null; do sleep 0.2; done
+pkill -INT -f "release/movv serve"; while pgrep -f "release/movv serve" >/dev/null; do sleep 0.2; done
 echo "B reads:"; B cat Family .env
 printf 'DATABASE_URL=postgres://db\nAPI_KEY=rotated-456\n' | B write Family .env
 (A serve > $T/a1.log 2>&1 &) ; sleep 4
 B sync | tail -1
-pkill -INT -f "movv serve"; while pgrep -f "movv serve" >/dev/null; do sleep 0.2; done
+pkill -INT -f "release/movv serve"; while pgrep -f "release/movv serve" >/dev/null; do sleep 0.2; done
 echo "A reads:"; A cat Family .env
 
 step "receipts and notifications: B opened A's .env, so A is told"
@@ -74,13 +74,20 @@ hits=[os.path.join(r,f) for d in ('$T/a','$T/b') for r,_,fs in os.walk(d) for f 
 print('LEAK in',hits) if hits else print('.env secret never stored unencrypted')
 "
 
+step "A deletes a shared file; B's copy is removed too"
+(B serve > $T/b3.log 2>&1 &) ; sleep 4
+A rm Family photo.jpg
+A sync | tail -1
+pkill -INT -f "release/movv serve"; while pgrep -f "release/movv serve" >/dev/null; do sleep 0.2; done
+B ls Family | grep -q photo.jpg && echo "DELETE NOT SYNCED" || echo "DELETE SYNCED"
+
 step "A removes trust in B; B (editor) tries to send a file to A"
 A untrust "Priya's laptop"
 (A serve > $T/a_serve.log 2>&1 &) ; sleep 4
 echo "notes" > $T/notes.txt
 B put Family $T/notes.txt
 B sync
-pkill -INT -f "movv serve"; while pgrep -f "movv serve" >/dev/null; do sleep 0.2; done
+pkill -INT -f "release/movv serve"; while pgrep -f "release/movv serve" >/dev/null; do sleep 0.2; done
 
 step "A audit history (verified)"
 A audit

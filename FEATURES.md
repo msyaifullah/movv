@@ -44,7 +44,13 @@ plus the `movv` command-line tool. No mobile apps yet.
 - **Files up to 20 GB** by default.
 - **Temporary copies**: received files are kept 7 days unless you choose **Keep**.
 - **Save a copy**: export a decrypted copy anywhere on your computer.
+- **Deletes sync**: in a shared directory, an owner or editor who deletes a file or folder deletes
+  it for every member. Viewers can only remove their own temporary copies.
 - **Delete or leave**: owners delete a directory for everyone; members leave it.
+- **Folders sync too**, empty ones included, so every member sees the same structure.
+- **Pairing again catches up**: a device you pair with again gets what it missed.
+- **Sends in the background**: every device is tried at the same time, new items go out within
+  seconds, and one file that can't be sent never holds up the rest.
 
 ## Writing and secrets
 

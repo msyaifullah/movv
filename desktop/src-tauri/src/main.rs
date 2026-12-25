@@ -693,10 +693,13 @@ fn create_dir(state: State<'_, App>, name: String) -> Res<String> {
 async fn add_files(state: State<'_, App>, dir: String, folder: String, paths: Vec<String>) -> Res<usize> {
     let s = shared(&state)?;
     tokio::task::spawn_blocking(move || -> Res<usize> {
-        let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
+        // Encrypting is the slow part; the vault is held only to check and to record each file.
+        let lock = || s.lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0;
         for p in paths {
-            g.add_file(&dir, &folder, &PathBuf::from(&p)).map_err(err)?;
+            let job = lock().prepare_add(&dir, &folder, &PathBuf::from(&p)).map_err(err)?;
+            let ready = job.run().map_err(err)?;
+            lock().commit_add(ready).map_err(err)?;
             n += 1;
         }
         Ok(n)
@@ -709,9 +712,22 @@ async fn add_files(state: State<'_, App>, dir: String, folder: String, paths: Ve
 #[tauri::command]
 async fn add_folder(state: State<'_, App>, dir: String, folder: String, path: String) -> Res<usize> {
     let s = shared(&state)?;
-    tokio::task::spawn_blocking(move || {
-        let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
-        g.add_tree(&dir, &folder, &PathBuf::from(path)).map_err(err)
+    tokio::task::spawn_blocking(move || -> Res<usize> {
+        let lock = || s.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = vault::plan_tree(&folder, &PathBuf::from(path)).map_err(err)?;
+        let mut n = 0;
+        for (into, p) in &plan.files {
+            let job = match lock().prepare_add(&dir, into, p) {
+                Ok(j) => j,
+                Err(e) if e.to_string().contains("already exists") => continue,
+                Err(e) => return Err(err(e)),
+            };
+            let ready = job.run().map_err(err)?;
+            lock().commit_add(ready).map_err(err)?;
+            n += 1;
+        }
+        lock().add_folders(&dir, &plan.empty).map_err(err)?;
+        Ok(n)
     })
     .await
     .map_err(err)?
@@ -730,9 +746,12 @@ fn create_folder(state: State<'_, App>, dir: String, folder: String) -> Res<Stri
 async fn export_file(state: State<'_, App>, file: String, path: String) -> Res<()> {
     let s = shared(&state)?;
     tokio::task::spawn_blocking(move || {
-        let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
-        // The save dialog has already asked about replacing an existing file.
-        g.export_file(&file, &PathBuf::from(path), true).map_err(err)
+        // The save dialog has already asked about replacing an existing file. Decrypting runs
+        // without holding the vault.
+        let out = PathBuf::from(path);
+        let blob = s.lock().unwrap_or_else(|e| e.into_inner()).open_blob(&file).map_err(err)?;
+        vault::export_to(&blob, &out).map_err(err)?;
+        s.lock().unwrap_or_else(|e| e.into_inner()).export_done(&file, &out).map_err(err)
     })
     .await
     .map_err(err)?
