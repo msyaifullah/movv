@@ -6,8 +6,8 @@ Download the file for your computer from the
 
 | System | File |
 |---|---|
-| macOS, Apple Silicon (M1–M4) | `movv_…_aarch64.dmg`, or `movv-…-macos-apple-silicon.zip` |
-| macOS, Intel | `movv_…_x64.dmg`, or `movv-…-macos-intel.zip` |
+| macOS, Apple Silicon (M1–M4) | `movv-…-macos-apple-silicon.zip` (signed releases also have `movv_…_aarch64.dmg`) |
+| macOS, Intel | `movv-…-macos-intel.zip` (signed releases also have `movv_…_x64.dmg`) |
 | Windows 10 and 11 | `movv_…_x64-setup.exe` (or `.msi`), or `movv-…-windows.zip` (no install) |
 | Linux | `.deb` (Ubuntu, Debian) or `.rpm` (Fedora) |
 
@@ -20,7 +20,7 @@ Every device you share with needs the same version or newer.
 Each release has a `SHA256SUMS-<system>.txt` file. Compare it with your download:
 
 ```sh
-shasum -a 256 movv_0.1.0_aarch64.dmg      # macOS, Linux
+shasum -a 256 movv-v0.1.0-rc.4-macos-apple-silicon.zip   # macOS, Linux
 ```
 
 ```powershell
@@ -34,7 +34,7 @@ The long number must match the one in the file. If it doesn't, don't install it.
 Test builds aren't signed by Apple yet, so macOS blocks them with "movv can't be opened"
 or "is damaged". This removes the download block for movv only:
 
-1. Open the **DMG** (or unzip the **.zip**).
+1. Unzip the **.zip** (double-click it). Test builds have no DMG; signed releases do.
 2. Drag **movv** into the **Applications** folder.
 3. Open **Terminal** (Applications → Utilities) and run:
 
