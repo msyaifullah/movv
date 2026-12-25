@@ -689,13 +689,18 @@ function newDirModal() {
     h('div', { class: 'foot' }, h('button', { class: 'btn big', type: 'button', onclick: closeModal }, 'Cancel'), h('button', { class: 'btn primary big', type: 'submit' }, 'Create'))));
 }
 async function sendNow(btn) {
-  btn && (btn.disabled = true);
+  if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; btn.setAttribute('aria-busy', 'true'); }
+  toast('Sending… this can take up to 20 seconds per device if one is offline.');
   try {
     const r = await invoke('sync_now');
     const sent = r.reduce((a, x) => a + x.delivered, 0);
-    const waiting = r.filter((x) => x.error).map((x) => x.device);
-    toast(sent ? `Delivered ${sent} item(s).` + (waiting.length ? ` Still waiting for ${waiting.join(', ')}.` : '') : `Nothing delivered. ${waiting.length ? waiting.join(', ') + ' not reachable right now.' : ''}`);
+    const failed = r.filter((x) => x.error);
+    const why = failed.map((x) => `${x.device}: ${/offline|timed out|deadline/i.test(x.error) ? 'not reachable (is movv open and unlocked there?)' : x.error}`).join(' · ');
+    if (sent) toast(`Delivered ${sent} item(s).` + (failed.length ? ` Still waiting · ${why}` : ''));
+    else if (failed.length) fail(`Nothing delivered. ${why}`);
+    else toast('Nothing to send.');
   } catch (e) { fail(e); }
+  await refreshStatus();
   render();
 }
 
