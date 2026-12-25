@@ -189,6 +189,13 @@ shown with the code is the one you expect.
 - The owner can pass files between members who haven't paired with each other. Files are signed
   by their author, so the owner **can't change a file, rename it, or claim someone else wrote it**.
   Other members can't relay at all.
+- If an editor is later removed or made a viewer, the owner records them as a **former editor** and
+  tells members. The owner may still pass on files they wrote while they could edit; files signed
+  by anyone who was never an editor are refused.
+- **Deletes** in a shared directory are signed by the owner or editor who made them, like file
+  versions, and checked the same way. A delete removes only that version or older, so a newer edit
+  made at the same time survives. Each device remembers deletions for 90 days, so an older copy
+  arriving late can't bring a deleted file back. Viewers' deletes stay on their own device.
 - Personal directories never leave the device.
 - Names from other devices are checked so they can't contain `/`, `..` or control characters
   and escape the vault folder.

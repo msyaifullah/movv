@@ -9,7 +9,7 @@ R() { MOVV_HOME=$T/r $M "$@"; }
 P() { MOVV_HOME=$T/p $M "$@"; }
 N() { MOVV_HOME=$T/n $M "$@"; }
 step() { echo; echo "=== $1"; }
-stop() { pkill -INT -f "movv serve" 2>/dev/null; while pgrep -f "movv serve" >/dev/null; do sleep 0.2; done; }
+stop() { pkill -INT -f "release/movv serve" 2>/dev/null; while pgrep -f "release/movv serve" >/dev/null; do sleep 0.2; done; }
 pair_with_ravi() { # $1 = function name of the requester
   (R serve --pairing > $T/r-pair.log 2>&1 &); sleep 4
   rm -f $T/fifo; mkfifo $T/fifo

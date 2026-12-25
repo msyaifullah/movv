@@ -30,7 +30,7 @@ use tokio::time::timeout;
 use tokio_util::io::SyncIoBridge;
 use zeroize::Zeroizing;
 
-use crate::vault::{Begin, DirKind, Incoming, Outgoing, Receipt, Role, Vault, short};
+use crate::vault::{Begin, Check, DirKind, Incoming, Outgoing, Receipt, Removal, Role, Vault, short};
 
 pub const ALPN_PAIR: &[u8] = b"movv/pair/1";
 pub const ALPN_XFER: &[u8] = b"movv/xfer/2";
@@ -375,6 +375,9 @@ enum Xfer {
         /// The owner's folders, so empty ones appear on members too. Older versions ignore it.
         #[serde(default)]
         folders: BTreeSet<String>,
+        /// Former editors, whose earlier files the owner may still pass on.
+        #[serde(default)]
+        former: BTreeSet<String>,
     },
     /// A signed file version. The receiver answers with a `Reply` before any data is sent.
     File(Incoming),
@@ -382,6 +385,8 @@ enum Xfer {
     Receipt(Receipt),
     /// A member leaving a shared directory (sent to its owner).
     Leave { dir: String },
+    /// Files or a folder deleted from a shared directory, signed by whoever deleted them.
+    Removal(Removal),
 }
 
 /// The receiver's answer to a file offer.
@@ -421,7 +426,7 @@ impl XferHandler {
     async fn receive(&self, peer: &str, inc: Incoming, send: &mut SendStream, recv: RecvStream) -> Result<Option<bool>> {
         let file = inc.file.clone();
         let out = async {
-            let begin = lock(&self.vault).receive_begin(peer, &inc);
+            let begin = self.begin(peer, &inc).await;
             match begin {
                 Err(e) => {
                     self.reject(peer, &e)?;
@@ -450,6 +455,21 @@ impl XferHandler {
         out
     }
 
+    /// Decide where to start. Re-encrypting an interrupted transfer's received part (for a
+    /// resume) can take a while for big files, so it runs without holding the vault.
+    async fn begin(&self, peer: &str, inc: &Incoming) -> Result<Begin> {
+        let check = lock(&self.vault).receive_check(peer, inc)?;
+        match check {
+            Check::Skip => Ok(Begin::Skip),
+            Check::Fresh => lock(&self.vault).receive_fresh(inc),
+            Check::Resume(done) => {
+                let plan = lock(&self.vault).rekey_plan(inc, done)?;
+                let (ok, plan) = tokio::task::spawn_blocking(move || (plan.run().is_ok(), plan)).await.map_err(|e| anyhow!("{e}"))?;
+                if ok { lock(&self.vault).rekey_commit(inc, plan) } else { lock(&self.vault).receive_fresh(inc) }
+            }
+        }
+    }
+
     fn reject(&self, peer: &str, e: &anyhow::Error) -> Result<()> {
         let mut v = lock(&self.vault);
         let l = v.device_label(peer);
@@ -474,11 +494,12 @@ impl XferHandler {
             };
             let msg: Xfer = read_msg(&mut recv, STEP).await?;
             let res: Result<bool> = match msg {
-                Xfer::Invite { dir, name, owner, members, names, folders } => {
-                    lock(&self.vault).apply_invite_named(&peer, &dir, &name, &owner, members, names, folders).map(|_| true)
+                Xfer::Invite { dir, name, owner, members, names, folders, former } => {
+                    lock(&self.vault).apply_invite_named(&peer, &dir, &name, &owner, members, names, folders, former).map(|_| true)
                 }
                 Xfer::Receipt(r) => lock(&self.vault).receive_receipt(&peer, r).map(|_| true),
                 Xfer::Leave { dir } => lock(&self.vault).receive_leave(&peer, &dir).map(|_| true),
+                Xfer::Removal(r) => lock(&self.vault).receive_removal(&peer, r).map(|_| true),
                 Xfer::File(inc) => {
                     if !self.active.lock().unwrap().insert(inc.file.clone()) {
                         write_msg(&mut send, &Reply::Busy).await?;
@@ -518,6 +539,34 @@ pub struct SyncReport {
 }
 
 /// Deliver queued directory updates and files to every reachable trusted device.
+/// Devices being synced right now, so the background loop and "Send now" never work on the
+/// same device at the same time.
+static SYNCING: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+/// How many times each queued item has failed (not counting "offline"); see `MAX_ITEM_FAILURES`.
+static FAILURES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, u32>>> = std::sync::LazyLock::new(Default::default);
+/// Wakes the background sender when something new is queued.
+static KICK: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+/// An item that fails this many times while its device is reachable is dropped and logged,
+/// so it can never hold up everything queued behind it.
+const MAX_ITEM_FAILURES: u32 = 5;
+
+/// Ask the background sender to deliver queued items now (called whenever something is queued).
+pub fn kick() {
+    KICK.notify_one();
+}
+
+struct SyncGuard(String);
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = SYNCING.lock() {
+            s.remove(&self.0);
+        }
+    }
+}
+
+/// Deliver queued directory updates and files to every reachable trusted device. Devices are
+/// handled at the same time, so an offline one doesn't delay the others.
 pub async fn sync(v: &Shared, ep: &Endpoint) -> Result<Vec<SyncReport>> {
     let peers: Vec<String> = {
         let g = lock(v);
@@ -526,18 +575,36 @@ pub async fn sync(v: &Shared, ep: &Endpoint) -> Result<Vec<SyncReport>> {
         p.dedup();
         p
     };
-    let mut out = Vec::new();
+    let mut set = tokio::task::JoinSet::new();
     for peer in peers {
-        let device = lock(v).device_label(&peer);
-        match sync_peer(v, ep, &peer).await {
-            Ok(n) => out.push(SyncReport { device, delivered: n, error: None }),
-            Err(e) => out.push(SyncReport { device, delivered: 0, error: Some(format!("{e:#}")) }),
-        }
+        let (v, ep) = (v.clone(), ep.clone());
+        set.spawn(async move {
+            let device = lock(&v).device_label(&peer);
+            let guard = {
+                let mut s = SYNCING.lock().unwrap();
+                if !s.insert(peer.clone()) {
+                    return SyncReport { device, delivered: 0, error: Some("already sending to this device".into()) };
+                }
+                SyncGuard(peer.clone())
+            };
+            let r = sync_peer(&v, &ep, &peer).await;
+            drop(guard);
+            match r {
+                Ok(n) => SyncReport { device, delivered: n, error: None },
+                Err(e) => SyncReport { device, delivered: 0, error: Some(format!("{e:#}")) },
+            }
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(r) = set.join_next().await {
+        out.push(r.map_err(|e| anyhow!("{e}"))?);
     }
     Ok(out)
 }
 
 enum Sent {
+    /// The other device is still receiving an earlier attempt of this file; try next round.
+    Busy,
     Delivered,
     Skipped,
     Refused(String),
@@ -557,6 +624,7 @@ async fn send_item(v: &Shared, conn: &Connection, peer: &str, item: &Outgoing) -
                     members: d.members.clone(),
                     names: g.member_names(dir),
                     folders: d.folders.clone(),
+                    former: d.former.clone(),
                 })
             };
             let Some(m) = msg else { return Ok(Sent::Gone) };
@@ -572,11 +640,15 @@ async fn send_item(v: &Shared, conn: &Connection, peer: &str, item: &Outgoing) -
             let me = lock(v).me();
             let mut members = BTreeMap::new();
             members.insert(me.clone(), Role::Owner);
-            write_msg(&mut send, &Xfer::Invite { dir: dir.clone(), name: name.clone(), owner: me, members, names: BTreeMap::new(), folders: BTreeSet::new() }).await?;
+            write_msg(&mut send, &Xfer::Invite { dir: dir.clone(), name: name.clone(), owner: me, members, names: BTreeMap::new(), folders: BTreeSet::new(), former: BTreeSet::new() }).await?;
             send.finish()?;
         }
         Outgoing::Leave { dir, .. } => {
             write_msg(&mut send, &Xfer::Leave { dir: dir.clone() }).await?;
+            send.finish()?;
+        }
+        Outgoing::Removal { removal, .. } => {
+            write_msg(&mut send, &Xfer::Removal(removal.clone())).await?;
             send.finish()?;
         }
         Outgoing::File { file, .. } => {
@@ -584,7 +656,7 @@ async fn send_item(v: &Shared, conn: &Connection, peer: &str, item: &Outgoing) -
             write_msg(&mut send, &Xfer::File(inc)).await?;
             match read_msg::<Reply>(&mut recv, STEP).await? {
                 Reply::Skip => return Ok(Sent::Skipped),
-                Reply::Busy => bail!("still receiving an earlier attempt; will retry"),
+                Reply::Busy => return Ok(Sent::Busy),
                 Reply::Refused { error } => return Ok(Sent::Refused(error)),
                 Reply::Ready { offset } => {
                     let (vv, fid) = (v.clone(), file.clone());
@@ -612,27 +684,52 @@ async fn sync_peer(v: &Shared, ep: &Endpoint, peer: &str) -> Result<usize> {
     let id: PublicKey = peer.parse()?;
     let conn = timeout(Duration::from_secs(20), ep.connect(id, ALPN_XFER)).await.context("offline")??;
     let mut n = 0;
+    // Items to leave for the next round: busy on the other side, or failed this time.
+    let mut later: Vec<Outgoing> = Vec::new();
     loop {
         // Files and directory updates first; receipts last.
         let item = {
             let g = lock(v);
-            let mine = || g.state.outbox.iter().filter(|o| o.peer() == peer);
+            let mine = || g.state.outbox.iter().filter(|o| o.peer() == peer && !later.contains(o));
             mine().find(|o| !matches!(o, Outgoing::Receipt { .. })).or_else(|| mine().next()).cloned()
         };
         let Some(item) = item else { break };
-        // An error here (connection lost) leaves the item queued; the receiver keeps what
-        // arrived so far and the next attempt resumes.
+        let key = format!("{peer}:{}", serde_json::to_string(&item).unwrap_or_default());
+        // An error here leaves the item queued; the receiver keeps what arrived so far and the
+        // next attempt resumes. Only a lost connection stops this round; one bad item doesn't
+        // hold up the rest.
         let outcome = match send_item(v, &conn, peer, &item).await {
             Ok(o) => o,
-            // A receipt that fails (for example, the other device runs an older movv) is dropped.
-            Err(_) if matches!(item, Outgoing::Receipt { .. } | Outgoing::Leave { .. }) => {
-                let mut g = lock(v);
-                g.state.outbox.retain(|o| o != &item);
-                g.save()?;
-                break;
+            Err(e) if conn.close_reason().is_some() => return Err(e),
+            Err(e) => {
+                let fails = {
+                    let mut f = FAILURES.lock().unwrap();
+                    let c = f.entry(key.clone()).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                // Receipts and leave notices aren't worth retrying (e.g. an older movv there).
+                let give_up = fails >= MAX_ITEM_FAILURES || matches!(item, Outgoing::Receipt { .. } | Outgoing::Leave { .. });
+                if give_up {
+                    FAILURES.lock().unwrap().remove(&key);
+                    let mut g = lock(v);
+                    g.state.outbox.retain(|o| o != &item);
+                    let l = g.device_label(peer);
+                    if !matches!(item, Outgoing::Receipt { .. }) {
+                        g.audit("delivery_failed", format!("gave up on an item for {l} after {fails} attempt(s): {e:#}"))?;
+                    }
+                    g.save()?;
+                } else {
+                    later.push(item);
+                }
+                continue;
             }
-            Err(e) => return Err(e),
         };
+        if matches!(outcome, Sent::Busy) {
+            later.push(item);
+            continue;
+        }
+        FAILURES.lock().unwrap().remove(&key);
         let mut g = lock(v);
         g.state.outbox.retain(|o| o != &item);
         let l = g.device_label(peer);
@@ -647,6 +744,7 @@ async fn sync_peer(v: &Shared, ep: &Endpoint, peer: &str) -> Result<usize> {
             Outgoing::Receipt { receipt, .. } => format!("receipt for {}", g.state.files.get(&receipt.file).map(|f| f.name.clone()).unwrap_or_default()),
             Outgoing::DirGone { name, .. } => format!("removal of {name}"),
             Outgoing::Leave { .. } => "leave notice".into(),
+            Outgoing::Removal { removal, .. } => format!("deletion of {} file(s) in {}", removal.files.len(), g.state.dirs.get(&removal.dir).map(|d| d.name.as_str()).unwrap_or("?")),
         };
         match outcome {
             Sent::Delivered if matches!(item, Outgoing::Receipt { .. }) => g.save()?,
@@ -670,7 +768,7 @@ async fn sync_peer(v: &Shared, ep: &Endpoint, peer: &str) -> Result<usize> {
                 }
                 g.save()?
             }
-            Sent::Gone => g.save()?,
+            Sent::Gone | Sent::Busy => g.save()?,
         }
     }
     conn.close(0u32.into(), b"done");
@@ -698,7 +796,11 @@ impl Service {
         let background = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             loop {
-                tick.tick().await;
+                // Every minute (retries, expiry), or about a second after something is queued.
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = KICK.notified() => tokio::time::sleep(Duration::from_secs(1)).await,
+                }
                 let purged = { lock(&bv).purge_expired().unwrap_or(0) };
                 let pending = !lock(&bv).state.outbox.is_empty();
                 if pending

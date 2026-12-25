@@ -695,7 +695,7 @@ async function sendNow(btn) {
     const r = await invoke('sync_now');
     const sent = r.reduce((a, x) => a + x.delivered, 0);
     const failed = r.filter((x) => x.error);
-    const why = failed.map((x) => `${x.device}: ${/offline|timed out|deadline/i.test(x.error) ? 'not reachable (is movv open and unlocked there?)' : x.error}`).join(' · ');
+    const why = failed.map((x) => `${x.device}: ${/already sending/i.test(x.error) ? 'already sending in the background' : /offline|timed out|deadline/i.test(x.error) ? 'not reachable (is movv open and unlocked there?)' : x.error}`).join(' · ');
     if (sent) toast(`Delivered ${sent} item(s).` + (failed.length ? ` Still waiting · ${why}` : ''));
     else if (failed.length) fail(`Nothing delivered. ${why}`);
     else toast('Nothing to send.');
@@ -963,8 +963,13 @@ async function fileDetail(f, d) {
   const where = [d.name, f.folder || null].filter(Boolean).join(' / ');
   const more = [];
   if (f.expires_at) more.push({ label: 'Keep (stop it being removed)', icon: 'pin', onclick: async () => { try { await invoke('keep_file', { file: f.id }); toast(`Keeping ${f.name}.`); } catch (e) { fail(e); } render(); } });
-  if (canWrite || f.expires_at) more.push({ label: 'Delete from this computer', icon: 'trash', onclick: async () => {
-    if (await confirmModal({ title: `Delete “${f.name}”?`, body: 'It will be removed from this computer and its key destroyed. Copies on other devices are not affected.', ok: 'Delete', danger: true })) {
+  // In a shared directory you can edit, deleting removes it for every member.
+  const forAll = canWrite && !d.personal;
+  if (canWrite || f.expires_at) more.push({ label: forAll ? 'Delete for everyone' : 'Delete from this computer', icon: 'trash', onclick: async () => {
+    const body = forAll
+      ? `It will be removed from ${d.name} on every member's device when they next connect, and its key destroyed. Saved copies outside movv are not affected.`
+      : 'It will be removed from this computer and its key destroyed. Copies on other devices are not affected.';
+    if (await confirmModal({ title: `Delete “${f.name}”?`, body, ok: forAll ? 'Delete for everyone' : 'Delete', danger: true })) {
       try { await invoke('delete_file', { file: f.id }); toast('Deleted.'); S.route = { ...S.route, sel: null }; } catch (e) { fail(e); } render();
     }
   } });
@@ -1091,7 +1096,8 @@ function folderDetail(d) {
       [h('button', { class: 'btn primary', onclick: () => shareItemModal(d, { kind: 'folder', path: d.folder, name: folderName(d.folder) }) }, icon('send', 'sm'), 'Share folder'),
         canWrite ? menuButton('', 'more', [{ label: 'Delete folder', icon: 'trash', onclick: async () => {
           const name = folderName(d.folder);
-          const ok = await confirmModal({ title: `Delete “${name}”?`, body: n ? `The folder and its ${n} item${n === 1 ? '' : 's'} are removed from this computer and their keys destroyed. Copies on other devices are not affected.` : 'The empty folder is removed.', ok: 'Delete folder', danger: true });
+          const everyone = !d.personal ? ` from ${d.name} on every member's device when they next connect` : ' from this computer';
+          const ok = await confirmModal({ title: `Delete “${name}”?`, body: n ? `The folder and its ${n} item${n === 1 ? '' : 's'} are removed${everyone}, and their keys destroyed.` : `The empty folder is removed${everyone}.`, ok: 'Delete folder', danger: true });
           if (!ok) return;
           try { await invoke('delete_folder', { dir: d.id, folder: d.folder }); toast(`Deleted ${name}.`); S.route = { view: 'dir', id: d.id, folder: d.folder.split('/').slice(0, -1).join('/') }; } catch (e) { fail(e); }
           render();

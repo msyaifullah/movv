@@ -115,7 +115,7 @@ enum Cmd {
     },
     /// Keep a received file instead of letting it expire
     Keep { dir: String, name: String },
-    /// Delete a file from this device
+    /// Delete a file (in a shared directory you can edit: for every member)
     Rm { dir: String, name: String },
     /// Delete a directory (the owner deletes it for everyone; a member leaves it)
     Rmdir {
@@ -498,8 +498,13 @@ async fn run() -> Result<()> {
             let mut v = open()?;
             let d = v.find_dir(&dir)?;
             let f = v.find_path(&d, &name)?;
+            let queued = v.state.outbox.len();
             v.delete_file(&f)?;
-            println!("Deleted from this device.");
+            if v.state.outbox.len() > queued {
+                println!("Deleted for everyone in '{dir}'. Run `movv sync` (or keep `movv serve` running) to tell the other devices.");
+            } else {
+                println!("Deleted from this device.");
+            }
         }
         Cmd::Sync => {
             let v = Arc::new(Mutex::new(open()?));
