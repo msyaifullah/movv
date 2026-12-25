@@ -1,7 +1,9 @@
 # Builds movv for macOS (separate Apple Silicon and Intel apps), Windows and Linux (.deb, .rpm)
 # and publishes it. The full process is in CONTRIBUTING.md.
 #
-# - A merge into release/vX.Y.Z      → the next test build vX.Y.Z-rc.N (pre-release, N counts up).
+# - A merge into release/vX.Y.Z      → the next test build vX.Y.Z-rc.N (pre-release, N counts up),
+#   but only if code changed since the last test build. Docs, tests and repository settings
+#   alone don't make a build (see NO_BUILD below).
 # - release/vX.Y.Z merged into main  → the final vX.Y.Z, after a person approves the
 #   "production" environment. A hotfix/... merged into main does the same for a patch release.
 # - Any other merge into main (docs, CI, process) → no release.
@@ -15,7 +17,6 @@ on:
   workflow_dispatch:
   push:
     branches: [main, "release/v*"]
-    paths-ignore: ["**.md", "docs/**", ".github/pull_request_template.md"]
 
 # Least privilege: read-only unless a job says otherwise.
 permissions:
@@ -60,7 +61,20 @@ jobs:
             [ "$v" = "$app" ] || { echo "::error::Branch $GITHUB_REF_NAME but the app version is $app. Set the version to $v first."; exit 1; }
             exists "v$v" && { echo "::error::v$v is already released. Start a new release branch."; exit 1; }
             last=$(git ls-remote --tags origin "refs/tags/v$v-rc.*" | sed -E 's#.*-rc\.([0-9]+)$#\1#' | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
-            tag="v$v-rc.$(( ${last:-0} + 1 ))"; kind=rc
+            # Compare with the last test build of this version, or else the newest earlier tag.
+            if [ -n "${last:-}" ]; then base="v$v-rc.$last"; else base=$(git tag --list 'v*' --sort=-v:refname | head -1); fi
+            # Files that don't change what gets built: docs, tests, repository settings.
+            NO_BUILD='(\.md$|^docs/|^tests/|^LICENSE|^NOTICE|^\.github/(rulesets/|dependabot\.yml|CODEOWNERS|pull_request_template\.md)|^\.gitleaks\.toml$|^\.cargo/audit\.toml$)'
+            code=""
+            if [ -n "$base" ]; then
+              code=$(git diff --name-only "$base" HEAD | grep -Ev "$NO_BUILD" || true)
+            fi
+            if [ -n "$base" ] && [ -z "$code" ]; then
+              echo "Only docs, tests or settings changed since $base: no new test build." >> "$GITHUB_STEP_SUMMARY"
+            else
+              tag="v$v-rc.$(( ${last:-0} + 1 ))"; kind=rc
+              { echo "Code changed since ${base:-the start}:"; echo "$code" | head -20 | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
+            fi
           elif [ "$GITHUB_REF_NAME" = main ]; then
             # Only a merged release/ or hotfix/ pull request publishes from main.
             head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].head.ref // ""')

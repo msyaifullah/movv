@@ -47,7 +47,7 @@ git checkout -b release/v0.2.0
 git push -u origin release/v0.2.0
 ```
 
-The first push builds `v0.2.0-rc.1`. The build refuses to start if the version numbers don't
+The first push builds the next rc if there's code that isn't in a test build yet. The build refuses to start if the version numbers don't
 match the branch name.
 
 ### 2. Make changes (agents and people)
@@ -57,7 +57,8 @@ match the branch name.
 3. The checks run: tests, lints, `cargo audit`, the macOS build, a secret scan, and the branch
    rule. Security-sensitive files are flagged at the top of the checks summary.
 4. **The maintainer reviews every line and merges.** The branch is deleted automatically.
-5. The merge builds the next test build, `v0.2.0-rc.2`, `rc.3` and so on, on the Releases page.
+5. If the merge changed code, it builds the next test build, `v0.2.0-rc.2`, `rc.3` and so on, on
+   the Releases page. Changes to only docs, tests or repository settings don't make a build.
 
 Docs, CI and process changes (`docs/…`, `ci/…`, `chore/…`) may go straight into `main`. Merging
 them publishes nothing.
