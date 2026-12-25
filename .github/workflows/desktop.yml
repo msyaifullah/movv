@@ -1,31 +1,95 @@
-# Builds movv for macOS (separate Apple Silicon and Intel apps), Windows and Linux (.deb, .rpm).
+# Builds movv for macOS (separate Apple Silicon and Intel apps), Windows and Linux (.deb, .rpm)
+# and publishes it. The full process is in CONTRIBUTING.md.
 #
-# - Push a tag like v0.1.0-rc.1, or a branch named release/v0.1.0-rc.1
-#   → a public pre-release anyone can download (the tag is created for you).
-# - Push a tag like v0.1.0, or a branch named release/v0.1.0 → a public release.
+# - A merge into release/vX.Y.Z      → the next test build vX.Y.Z-rc.N (pre-release, N counts up).
+# - release/vX.Y.Z merged into main  → the final vX.Y.Z, after a person approves the
+#   "production" environment. A hotfix/... merged into main does the same for a patch release.
+# - Any other merge into main (docs, CI, process) → no release.
 # - "Run workflow" in the Actions tab → a draft release only you can see.
 #
-# Each release gets the installers plus a SHA256SUMS file per platform.
-#
-# Signing is automatic when the secrets in SIGNING.md are set; without them the
-# installers are built unsigned.
+# Each release gets the installers plus a SHA256SUMS file per platform. Third-party actions are
+# pinned to exact commits. Signing is automatic when the secrets in SIGNING.md are set.
 name: desktop
 
 on:
   workflow_dispatch:
   push:
-    tags: ["v*"]
-    branches: ["release/v*"]
+    branches: [main, "release/v*"]
+    paths-ignore: ["**.md", "docs/**", ".github/pull_request_template.md"]
 
+# Least privilege: read-only unless a job says otherwise.
 permissions:
-  contents: write
+  contents: read
+
+# One release build per branch at a time, so two merges can't claim the same rc number.
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  # Decides what this run publishes, once, for every platform.
+  plan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.p.outputs.tag }}
+      ref: ${{ steps.p.outputs.ref }}
+      kind: ${{ steps.p.outputs.kind }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - id: p
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          app=$(jq -r .version desktop/src-tauri/tauri.conf.json)
+          core=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "$app" = "$core" ] || { echo "::error::Version mismatch: tauri.conf.json $app, Cargo.toml $core"; exit 1; }
+          exists() { git ls-remote --exit-code --tags origin "refs/tags/$1" >/dev/null 2>&1; }
+          tag=""; kind=none
+          if [ "$EVENT" = workflow_dispatch ]; then
+            kind=draft
+          elif [[ "$GITHUB_REF_NAME" == release/v* ]]; then
+            v="${GITHUB_REF_NAME#release/v}"
+            [ "$v" = "$app" ] || { echo "::error::Branch $GITHUB_REF_NAME but the app version is $app. Set the version to $v first."; exit 1; }
+            exists "v$v" && { echo "::error::v$v is already released. Start a new release branch."; exit 1; }
+            last=$(git ls-remote --tags origin "refs/tags/v$v-rc.*" | sed -E 's#.*-rc\.([0-9]+)$#\1#' | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
+            tag="v$v-rc.$(( ${last:-0} + 1 ))"; kind=rc
+          elif [ "$GITHUB_REF_NAME" = main ]; then
+            # Only a merged release/ or hotfix/ pull request publishes from main.
+            head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].head.ref // ""')
+            if [[ "$head" == release/v* || "$head" == hotfix/* ]]; then
+              if [[ "$head" == release/v* ]]; then
+                [ "${head#release/v}" = "$app" ] || { echo "::error::Merged $head but the app version is $app"; exit 1; }
+              fi
+              exists "v$app" && { echo "::error::v$app is already released. A hotfix must raise the version (e.g. 0.1.1)."; exit 1; }
+              tag="v$app"; kind=release
+            else
+              echo "Merge from '${head:-a direct push}': nothing to publish." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          echo "Plan: ${kind} ${tag} from $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
   test:
+    needs: plan
+    if: needs.plan.outputs.kind != 'none'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - name: Core tests
         run: cargo test --release -p movv
       - name: Known vulnerabilities (cargo audit)
@@ -33,8 +97,23 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit
 
+  # A person must approve every final release: create the "production" environment with
+  # yourself as a required reviewer (CONTRIBUTING.md). Test builds (rc) don't wait.
+  approve:
+    needs: [plan, test]
+    if: needs.plan.outputs.kind == 'release'
+    runs-on: ubuntu-24.04
+    environment: production
+    steps:
+      - run: echo "Approved release ${{ needs.plan.outputs.tag }} from ${{ needs.plan.outputs.ref }}"
+
   build:
-    needs: test
+    needs: [plan, test, approve]
+    if: >-
+      always() && needs.plan.result == 'success' && needs.plan.outputs.kind != 'none' && needs.test.result == 'success' &&
+      (needs.approve.result == 'success' || needs.approve.result == 'skipped')
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -65,22 +144,20 @@ jobs:
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
 
       - name: Release name
         shell: bash
-        run: |
-          case "$GITHUB_REF" in
-            refs/tags/*) echo "RELEASE_TAG=$GITHUB_REF_NAME" >> "$GITHUB_ENV" ;;
-            refs/heads/release/*) echo "RELEASE_TAG=${GITHUB_REF_NAME#release/}" >> "$GITHUB_ENV" ;;
-            *) echo "RELEASE_TAG=" >> "$GITHUB_ENV" ;;
-          esac
+        run: echo "RELEASE_TAG=${{ needs.plan.outputs.tag }}" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: ${{ startsWith(matrix.platform, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Linux build libraries
@@ -149,7 +226,7 @@ jobs:
         working-directory: desktop
         run: npm install
 
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         id: tauri
         # Signed Mac builds make a DMG; if the build machine won't release its disk image, the
         # step below tries once more.
@@ -159,6 +236,7 @@ jobs:
         with:
           projectPath: desktop
           tagName: ${{ env.RELEASE_TAG != '' && env.RELEASE_TAG || 'movv-v__VERSION__' }}
+          commitish: ${{ needs.plan.outputs.ref }}
           releaseName: ${{ env.RELEASE_TAG != '' && format('movv {0}', env.RELEASE_TAG) || 'movv v__VERSION__ (draft)' }}
           releaseBody: |
             ## Download
@@ -249,7 +327,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP"
           spctl --assess --type execute --verbose=4 "$APP" || echo "::warning::Gatekeeper assessment failed (not notarized yet?)"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: movv-${{ matrix.label }}
           path: |
