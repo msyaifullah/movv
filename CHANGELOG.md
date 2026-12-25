@@ -23,8 +23,10 @@ The first release. movv is early software and has not been independently audited
   every member. Older copies arriving late can't bring it back.
 - **Sharing**: files by someone later removed or made a viewer still reach new members; pairing
   again with a device sends it what it missed; empty folders reach members.
-- **No more freezes**: sending, adding files, saving copies and resuming transfers no longer
-  lock the app; every device is sent to at the same time, in the background, within seconds.
+- **Moving out of a shared directory** now removes the file for every member, like a delete;
+  before, they kept it.
+- **No more freezes**: sending, adding files, copying and moving between directories, saving
+  copies and resuming transfers no longer lock the app; every device is sent to at the same time, in the background, within seconds.
   One file that can't be sent no longer holds up the rest.
 - **Crypto libraries upgraded** together (argon2 0.6, chacha20poly1305 0.11, hmac 0.13, sha2 0.11,
   rand 0.10, bip39 3), with tests proving vaults from earlier builds still open and older

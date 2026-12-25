@@ -788,7 +788,9 @@ async function shareItemModal(d, item) {
       h('label', { class: 'check' }, rNew, 'A new shared directory'),
       h('label', { class: 'check' + (others.length ? '' : ' off') }, rOld, 'A directory I already have')),
     secNew, secOld,
-    move ? h('label', { class: 'check' }, move, `Remove it from “${where}” afterwards (move instead of copy)`) : null,
+    move ? h('label', { class: 'check' }, move, d.personal
+      ? `Remove it from “${where}” afterwards (move instead of copy)`
+      : `Remove it from “${where}” afterwards, for every member (move instead of copy)`) : null,
     err,
     h('div', { class: 'foot' }, h('button', { class: 'btn big', type: 'button', onclick: closeModal }, 'Cancel'), btn)));
 }

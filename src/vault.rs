@@ -279,6 +279,70 @@ impl AddJob {
     }
 }
 
+/// One file of a copy (see `Vault::plan_copy_file`).
+pub struct CopyJob {
+    src: String,
+    src_version: u64,
+    src_hash: String,
+    blob: BlobReader,
+    name: String,
+    size: u64,
+    dest: String,
+    new: String,
+    key: Key,
+    tmp: PathBuf,
+}
+
+/// A planned copy or move. `run` re-encrypts the files without the vault; then
+/// `Vault::commit_copy` puts them in place.
+pub struct CopyPlan {
+    from_dir: String,
+    to_dir: String,
+    jobs: Vec<CopyJob>,
+    folders: Vec<String>,
+    remove_folder: Option<String>,
+    remove_original: bool,
+    label: String,
+    single: bool,
+}
+
+/// A copy whose files are re-encrypted and waiting for `Vault::commit_copy`.
+pub struct CopyReady {
+    plan: CopyPlan,
+    hashes: Vec<String>,
+}
+
+impl CopyPlan {
+    /// The slow part: decrypt each file and encrypt it again under its new key, checking it
+    /// against its recorded fingerprint. Leaves no temporary files if anything fails.
+    pub fn run(self) -> Result<CopyReady> {
+        let mut hashes = Vec::with_capacity(self.jobs.len());
+        for j in &self.jobs {
+            let res = (|| -> Result<String> {
+                let aad = crypto::blob_aad(crypto::BLOB_V2, &j.new, j.size)?;
+                let mut cw = crypto::ChunkWriter::create(&j.key, &aad, j.size, BufWriter::new(private_file(&j.tmp)?))?;
+                let mut sink = Reencrypt { out: &mut cw, hasher: blake3::Hasher::new() };
+                let n = j.blob.read_from(0, &mut sink)?;
+                ensure!(n == j.size, "stored file has the wrong size");
+                let hash = sink.hasher.finalize().to_hex().to_string();
+                ensure!(hash == j.src_hash, "stored file failed its integrity check");
+                cw.finish()?.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
+                Ok(hash)
+            })();
+            match res {
+                Ok(h) => hashes.push(h),
+                Err(e) => {
+                    for j in &self.jobs {
+                        let _ = fs::remove_file(&j.tmp);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(CopyReady { plan: self, hashes })
+    }
+}
+
 /// What `receive_check` decided about an offered file version.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Check {
@@ -1681,44 +1745,6 @@ impl Vault {
 
     /// Re-encrypt one stored file into another directory under a new id and key.
     /// The plaintext only passes through memory, one chunk at a time.
-    fn copy_one(&mut self, id: &str, to_dir: &str, to_folder: &str) -> Result<String> {
-        let f = self.state.files.get(id).cloned().ok_or_else(|| anyhow!("unknown file"))?;
-        ensure!(self.role_of(&f.dir, &self.me()).is_some(), "you are not a member of that directory");
-        ensure!(
-            self.find_file(to_dir, to_folder, &f.name).is_err(),
-            "a file named '{}' already exists in {}",
-            join_folder(to_folder, &f.name),
-            self.state.dirs[to_dir].name
-        );
-        let new = hex::encode(crypto::random_bytes::<16>());
-        let key = crypto::random_key();
-        let tmp = self.blob_path(&format!("{new}.part"));
-        let res = (|| -> Result<String> {
-            let aad = crypto::blob_aad(crypto::BLOB_V2, &new, f.size)?;
-            let mut cw = crypto::ChunkWriter::create(&key, &aad, f.size, BufWriter::new(private_file(&tmp)?))?;
-            let mut sink = Reencrypt { out: &mut cw, hasher: blake3::Hasher::new() };
-            let n = self.read_file(id, &mut sink)?;
-            ensure!(n == f.size, "stored file has the wrong size");
-            let hash = sink.hasher.finalize().to_hex().to_string();
-            ensure!(hash == f.blake3, "stored file failed its integrity check");
-            cw.finish()?.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
-            Ok(hash)
-        })();
-        let hash = match res {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-        fs::rename(&tmp, self.blob_path(&new))?;
-        let meta = self.new_meta(to_dir, to_folder, &f.name, f.size, hash, hex::encode(key.as_ref()));
-        self.state.files.insert(new.clone(), meta);
-        self.stamp_mine(&new)?;
-        self.queue_file_to_members(to_dir, &new, &[]);
-        Ok(new)
-    }
-
     fn check_target(&self, from_dir: &str, to_dir: &str, to_folder: &str, remove_original: bool) -> Result<String> {
         self.require_write(to_dir)?;
         if remove_original {
@@ -1729,24 +1755,33 @@ impl Vault {
 
     /// Copy (or move) a file into another directory, e.g. from "My vault" into a shared one.
     pub fn copy_file(&mut self, id: &str, to_dir: &str, to_folder: &str, remove_original: bool) -> Result<String> {
-        let f = self.state.files.get(id).cloned().ok_or_else(|| anyhow!("unknown file"))?;
-        let to_folder = self.check_target(&f.dir, to_dir, to_folder, remove_original)?;
-        ensure!(!(f.dir == to_dir && f.folder == to_folder), "the file is already there");
-        let new = self.copy_one(id, to_dir, &to_folder)?;
-        if remove_original {
-            self.delete_file_inner(id)?;
-        }
-        let (from, to) = (self.state.dirs[&f.dir].name.clone(), self.state.dirs[to_dir].name.clone());
-        let what = if remove_original { "file_moved" } else { "file_copied" };
-        self.audit(what, format!("{} from {from} to {to}", join_folder(&to_folder, &f.name)))?;
-        self.save()?;
-        Ok(new)
+        let ready = self.plan_copy_file(id, to_dir, to_folder, remove_original)?.run()?;
+        self.commit_copy_ids(ready)?.pop().ok_or_else(|| anyhow!("nothing was copied"))
     }
 
     /// Copy (or move) a folder and everything in it into another directory.
     /// With `keep_name` the folder itself is recreated there; without it only its contents are.
     /// An empty `folder` means the whole directory.
     pub fn copy_folder(&mut self, dir: &str, folder: &str, to_dir: &str, to_folder: &str, keep_name: bool, remove_original: bool) -> Result<usize> {
+        let ready = self.plan_copy_folder(dir, folder, to_dir, to_folder, keep_name, remove_original)?.run()?;
+        self.commit_copy(ready)
+    }
+
+    /// First step of copying one file: checks, new ids and keys. Quick; the re-encryption
+    /// (`CopyPlan::run`) runs without holding the vault.
+    pub fn plan_copy_file(&self, id: &str, to_dir: &str, to_folder: &str, remove_original: bool) -> Result<CopyPlan> {
+        let f = self.state.files.get(id).cloned().ok_or_else(|| anyhow!("unknown file"))?;
+        let to_folder = self.check_target(&f.dir, to_dir, to_folder, remove_original)?;
+        ensure!(self.role_of(&f.dir, &self.me()).is_some(), "you are not a member of that directory");
+        ensure!(!(f.dir == to_dir && f.folder == to_folder), "the file is already there");
+        ensure!(self.find_file(to_dir, &to_folder, &f.name).is_err(), "a file named '{}' already exists in {}", join_folder(&to_folder, &f.name), self.state.dirs[to_dir].name);
+        let job = self.copy_job(id, &to_folder)?;
+        let label = join_folder(&to_folder, &f.name);
+        Ok(CopyPlan { from_dir: f.dir.clone(), to_dir: to_dir.to_string(), jobs: vec![job], folders: Vec::new(), remove_folder: None, remove_original, label, single: true })
+    }
+
+    /// First step of copying a folder (see `copy_folder`).
+    pub fn plan_copy_folder(&self, dir: &str, folder: &str, to_dir: &str, to_folder: &str, keep_name: bool, remove_original: bool) -> Result<CopyPlan> {
         let folder = valid_folder(folder)?;
         let to_folder = self.check_target(dir, to_dir, to_folder, remove_original)?;
         ensure!(self.role_of(dir, &self.me()).is_some(), "you are not a member of that directory");
@@ -1771,32 +1806,123 @@ impl Vault {
         for (_, dest, name) in &files {
             ensure!(self.find_file(to_dir, dest, name).is_err(), "'{}' already exists there", join_folder(dest, name));
         }
-        let empty: Vec<String> = self.state.dirs[dir].folders.iter().filter(|f| inside(f)).cloned().collect();
-        for (id, dest, _) in &files {
-            self.copy_one(id, to_dir, dest)?;
+        let mut folders: Vec<String> = self.state.dirs[dir].folders.iter().filter(|f| inside(f)).map(|f| join_folder(&dest_root, &rel(f))).filter(|m| !m.is_empty()).collect();
+        if !dest_root.is_empty() && files.is_empty() {
+            folders.push(dest_root.clone());
         }
-        let target = self.state.dirs.get_mut(to_dir).unwrap();
-        for f in &empty {
-            let mapped = join_folder(&dest_root, &rel(f));
-            if !mapped.is_empty() {
-                target.folders.insert(mapped);
+        let jobs = files.iter().map(|(id, dest, _)| self.copy_job(id, dest)).collect::<Result<Vec<_>>>()?;
+        let label = if folder.is_empty() { "everything".to_string() } else { folder.clone() };
+        Ok(CopyPlan {
+            from_dir: dir.to_string(),
+            to_dir: to_dir.to_string(),
+            jobs,
+            folders,
+            remove_folder: remove_original.then(|| folder.clone()),
+            remove_original,
+            label,
+            single: false,
+        })
+    }
+
+    fn copy_job(&self, id: &str, dest: &str) -> Result<CopyJob> {
+        let f = &self.state.files[id];
+        let new = hex::encode(crypto::random_bytes::<16>());
+        Ok(CopyJob {
+            src: id.to_string(),
+            src_version: f.version,
+            src_hash: f.blake3.clone(),
+            blob: self.open_blob(id)?,
+            name: f.name.clone(),
+            size: f.size,
+            dest: dest.to_string(),
+            tmp: self.blob_path(&format!("{new}.part")),
+            new,
+            key: crypto::random_key(),
+        })
+    }
+
+    /// Last step of a copy or move: check that nothing changed meanwhile, then put the new
+    /// copies in place (and, for a move, delete the originals, for everyone if shared). Quick.
+    pub fn commit_copy(&mut self, ready: CopyReady) -> Result<usize> {
+        Ok(self.commit_copy_ids(ready)?.len())
+    }
+
+    /// `commit_copy`, returning the new copies' ids.
+    fn commit_copy_ids(&mut self, ready: CopyReady) -> Result<Vec<String>> {
+        let CopyReady { plan, hashes } = ready;
+        let cleanup = |p: &CopyPlan| {
+            for j in &p.jobs {
+                let _ = fs::remove_file(&j.tmp);
+            }
+        };
+        let check = (|| -> Result<()> {
+            self.require_write(&plan.to_dir)?;
+            if plan.remove_original {
+                self.require_write(&plan.from_dir)?;
+            }
+            for j in &plan.jobs {
+                ensure!(self.find_file(&plan.to_dir, &j.dest, &j.name).is_err(), "'{}' was created there meanwhile", join_folder(&j.dest, &j.name));
+                if plan.remove_original {
+                    let same = self.state.files.get(&j.src).is_some_and(|f| f.version == j.src_version);
+                    ensure!(same, "'{}' changed or was removed while it was being moved; nothing was moved", j.name);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = check {
+            cleanup(&plan);
+            return Err(e);
+        }
+        for (j, hash) in plan.jobs.iter().zip(&hashes) {
+            fs::rename(&j.tmp, self.blob_path(&j.new))?;
+            let meta = self.new_meta(&plan.to_dir, &j.dest, &j.name, j.size, hash.clone(), hex::encode(j.key.as_ref()));
+            self.state.files.insert(j.new.clone(), meta);
+            self.stamp_mine(&j.new)?;
+            self.queue_file_to_members(&plan.to_dir, &j.new, &[]);
+        }
+        if !plan.folders.is_empty() {
+            let me = self.me();
+            let target = self.state.dirs.get_mut(&plan.to_dir).ok_or_else(|| anyhow!("unknown directory"))?;
+            for f in &plan.folders {
+                target.folders.insert(f.clone());
+            }
+            if target.kind == DirKind::Shared && target.owner == me {
+                self.queue_invite_to_all(&plan.to_dir);
             }
         }
-        if !dest_root.is_empty() && files.is_empty() {
-            target.folders.insert(dest_root.clone());
-        }
-        if remove_original {
-            for (id, _, _) in &files {
+        if plan.remove_original {
+            // A move deletes the originals the same way a delete does: for every member when the
+            // source is a shared directory this device can edit.
+            let gone: Vec<(String, u64)> = plan.jobs.iter().map(|j| (j.src.clone(), j.src_version)).collect();
+            for (id, _) in &gone {
                 self.delete_file_inner(id)?;
             }
-            self.state.dirs.get_mut(dir).unwrap().folders.retain(|f| !inside(f));
+            let folder = plan.remove_folder.clone().unwrap_or_default();
+            if plan.remove_folder.is_some() {
+                let inside = |f: &str| folder.is_empty() || f == folder || f.starts_with(&format!("{folder}/"));
+                if let Some(d) = self.state.dirs.get_mut(&plan.from_dir) {
+                    d.folders.retain(|f| !inside(f));
+                }
+            }
+            if self.deletes_for_everyone(&plan.from_dir) && (!gone.is_empty() || !folder.is_empty()) {
+                for (id, v) in &gone {
+                    self.remember_deleted(id, &plan.from_dir, *v);
+                }
+                let r = self.make_removal(&plan.from_dir, gone, &folder);
+                self.queue_removal(&plan.from_dir, r, &[]);
+            }
         }
-        let (from, to) = (self.state.dirs[dir].name.clone(), self.state.dirs[to_dir].name.clone());
-        let label = if folder.is_empty() { "everything".to_string() } else { folder.clone() };
-        let what = if remove_original { "folder_moved" } else { "folder_copied" };
-        self.audit(what, format!("{label} from {from} to {to} ({} files)", files.len()))?;
+        let (from, to) = (self.state.dirs[&plan.from_dir].name.clone(), self.state.dirs[&plan.to_dir].name.clone());
+        let what = match (plan.single, plan.remove_original) {
+            (true, false) => "file_copied",
+            (true, true) => "file_moved",
+            (false, false) => "folder_copied",
+            (false, true) => "folder_moved",
+        };
+        let detail = if plan.single { format!("{} from {from} to {to}", plan.label) } else { format!("{} from {from} to {to} ({} files)", plan.label, plan.jobs.len()) };
+        self.audit(what, detail)?;
         self.save()?;
-        Ok(files.len())
+        Ok(plan.jobs.iter().map(|j| j.new.clone()).collect())
     }
 
     /// Create a text file (an .env, JSON, notes …) straight from memory; nothing unencrypted touches the disk.
@@ -3098,6 +3224,56 @@ mod tests {
         let r = ms[0].make_removal(&dir, vec![(f.clone(), 1)], "");
         assert!(owner.receive_removal(&m, r).is_err());
         assert!(owner.state.files.contains_key(&f));
+    }
+
+    #[test]
+    fn moving_out_of_a_shared_directory_removes_it_for_everyone() {
+        let (_d, mut owner, mut ms, dir) = group(1);
+        let f = owner.create_text_file(&dir, "", "plan.txt", "x").unwrap();
+        pump(&mut owner, &mut ms[0]);
+        assert!(ms[0].state.files.contains_key(&f));
+        // The owner moves it into their personal space.
+        let main = owner.state.main_dir.clone();
+        owner.copy_file(&f, &main, "", true).unwrap();
+        pump(&mut owner, &mut ms[0]);
+        assert!(!ms[0].state.files.contains_key(&f), "a move out of a shared directory is a delete there, for everyone");
+        assert_eq!(tree(&owner, &main), vec!["plan.txt"]);
+    }
+
+    #[test]
+    fn copying_works_in_steps_and_rechecks_before_committing() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::init(d.path(), PW, "Me").unwrap();
+        let main = v.state.main_dir.clone();
+        let fam = v.create_dir("Family").unwrap();
+        let big: Vec<u8> = (0..(crypto::CHUNK + 777)).map(|i| (i % 233) as u8).collect();
+        let src = d.path().join("big.bin");
+        fs::write(&src, &big).unwrap();
+        v.add_file(&main, "Trip", &src).unwrap();
+        v.create_text_file(&main, "Trip", "a.txt", "aaa").unwrap();
+        // Plan (locked), run (no vault), commit (locked).
+        let plan = v.plan_copy_folder(&main, "Trip", &fam, "", true, false).unwrap();
+        let ready = plan.run().unwrap();
+        assert_eq!(v.commit_copy(ready).unwrap(), 2);
+        let id = v.find_file(&fam, "Trip", "big.bin").unwrap();
+        let mut out = Vec::new();
+        v.read_file(&id, &mut out).unwrap();
+        assert_eq!(out, big);
+        // Something with the same name appears while the copy runs: the commit refuses and
+        // leaves no temporary files.
+        let plan = v.plan_copy_folder(&main, "Trip", &fam, "Later", true, false).unwrap();
+        let ready = plan.run().unwrap();
+        v.create_text_file(&fam, "Later/Trip", "a.txt", "made meanwhile").unwrap();
+        assert!(v.commit_copy(ready).is_err());
+        assert_eq!(fs::read_dir(d.path().join("blobs")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")).count(), 0);
+        // A source edited while a move runs isn't deleted: the move is refused instead.
+        let a = v.find_file(&main, "Trip", "a.txt").unwrap();
+        let plan = v.plan_copy_file(&a, &fam, "", true).unwrap();
+        let ready = plan.run().unwrap();
+        let base = v.state.files[&a].version;
+        v.update_text(&a, "edited meanwhile", base).unwrap();
+        assert!(v.commit_copy(ready).is_err());
+        assert!(v.state.files.contains_key(&a), "the newer edit is kept");
     }
 
     #[test]
