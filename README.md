@@ -13,6 +13,8 @@ tool, written in Rust.
 > and tell us what you find, but don't make it the only protection for data where a leak
 > would cause serious harm.
 
+**More:** [All features](FEATURES.md) · [Roadmap and our promise](ROADMAP.md) · [Security](SECURITY.md)
+
 **On this page:** [What it does](#what-it-does) · [How your files are protected](#how-your-files-are-protected) ·
 [What movv doesn't protect against](#what-movv-doesnt-protect-against) · [Check it yourself](#check-it-yourself) ·
 [Install](#install) · [Using the app](#using-the-app) · [Command line](#command-line-tool) ·
@@ -334,6 +336,8 @@ desktop/ui/          the app's screens (HTML, CSS, JavaScript)
 desktop/src-tauri/   the desktop app (Tauri 2)
 tests/               multi-device tests on one machine
 .cargo/audit.toml    reviewed dependency advisories, with reasons
+FEATURES.md          everything movv does today
+ROADMAP.md           what's next (free and paid) and our promise
 SECURITY.md          threat model, design, limits, reporting
 INSTALL.md           installing and verifying downloads
 SIGNING.md           signing installers (and enabling Touch ID)
@@ -359,8 +363,6 @@ The bundled IBM Plex fonts are under the [SIL Open Font License](desktop/ui/font
 
 ## Roadmap
 
-1. External security review
-2. Windows Hello unlock
-3. Move and rename files and folders, synced to members
-4. Transfer progress in the app
-5. Signed automatic updates
+What's coming next, free and paid, is in [ROADMAP.md](ROADMAP.md), together with
+**our promise**: no ads, no tracking, no account for sharing, and nothing free today ever
+becomes paid. The full list of what movv does today is in [FEATURES.md](FEATURES.md).
