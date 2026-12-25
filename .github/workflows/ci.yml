@@ -1,20 +1,28 @@
-# Checks every push and pull request: tests, lints and known-vulnerable dependencies.
+# Checks every pull request and every change to main and release branches. These jobs are the
+# required status checks in the branch rules (CONTRIBUTING.md → "Repository settings").
 name: ci
 
 on:
-  push:
   pull_request:
+  push:
+    branches: [main, "release/v*", "hotfix/*"]
 
+# Least privilege: nothing here can write to the repository.
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   core:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
       - name: Tests
         run: cargo test -p movv
@@ -29,11 +37,73 @@ jobs:
   macos:
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
       - name: Clippy (macOS)
         run: cargo clippy -p movv --all-targets -- -D warnings
       - name: Tests (macOS)
         run: cargo test -p movv
+
+  # Stops passwords, keys and tokens from landing in the repository, whoever wrote the change.
+  secrets:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+  # Enforces where each kind of branch may merge, and flags security-sensitive changes so the
+  # reviewer looks at them closely.
+  policy:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - name: Branch rules
+        shell: bash
+        env:
+          HEAD: ${{ github.head_ref }}
+          BASE: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          ok() { echo "Branch rule: $HEAD → $BASE is allowed."; exit 0; }
+          case "$HEAD" in
+            agent/*|feat/*|fix/*|dependabot/*)
+              [[ "$BASE" == release/v* || "$BASE" == main ]] && ok ;;
+            docs/*|ci/*|chore/*)
+              [[ "$BASE" == main || "$BASE" == release/v* ]] && ok ;;
+            release/v*)
+              [[ "$BASE" == main ]] && ok ;;
+            hotfix/*)
+              [[ "$BASE" == main ]] && ok ;;
+            main)
+              [[ "$BASE" == release/v* ]] && ok ;;  # bringing a hotfix into the open release
+          esac
+          echo "::error::Branch $HEAD can't merge into $BASE. See CONTRIBUTING.md → Branches."
+          exit 1
+      - name: Security-sensitive changes
+        shell: bash
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          git diff --name-only "origin/$BASE...HEAD" > changed.txt
+          grep -E '^(src/crypto\.rs|src/net\.rs|src/touchid\.rs|src/vault\.rs|\.github/|\.cargo/|Cargo\.(toml|lock)|desktop/src-tauri/(tauri\.conf\.json|capabilities/)|SECURITY\.md|AGENTS\.md|CLAUDE\.md)' changed.txt > sensitive.txt || true
+          if [ -s sensitive.txt ]; then
+            {
+              echo "### Security-sensitive files changed"
+              echo "Review these closely (crypto, networking, storage, CI, dependencies, agent rules):"
+              sed 's/^/- `/; s/$/`/' sensitive.txt
+            } >> "$GITHUB_STEP_SUMMARY"
+            while read -r f; do echo "::warning file=$f::Security-sensitive file changed: review closely"; done < sensitive.txt
+          else
+            echo "No security-sensitive files changed." >> "$GITHUB_STEP_SUMMARY"
+          fi

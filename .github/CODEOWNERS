@@ -1,0 +1,14 @@
+# Every change is reviewed by the maintainer before it merges. Paths below are security-sensitive:
+# the "policy" check flags them on every pull request.
+*                         @msyaifullah
+/src/crypto.rs            @msyaifullah
+/src/net.rs               @msyaifullah
+/src/vault.rs             @msyaifullah
+/src/touchid.rs           @msyaifullah
+/.github/                 @msyaifullah
+/.cargo/                  @msyaifullah
+/Cargo.toml               @msyaifullah
+/Cargo.lock               @msyaifullah
+/SECURITY.md              @msyaifullah
+/AGENTS.md                @msyaifullah
+/CLAUDE.md                @msyaifullah

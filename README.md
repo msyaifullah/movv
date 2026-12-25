@@ -338,6 +338,8 @@ tests/               multi-device tests on one machine
 .cargo/audit.toml    reviewed dependency advisories, with reasons
 FEATURES.md          everything movv does today
 ROADMAP.md           what's next (free and paid) and our promise
+CONTRIBUTING.md      branches, releases, reviews and security rules
+AGENTS.md            rules for AI agents (CLAUDE.md points to it)
 SECURITY.md          threat model, design, limits, reporting
 INSTALL.md           installing and verifying downloads
 SIGNING.md           signing installers (and enabling Touch ID)
@@ -345,6 +347,12 @@ LICENSE-MIT, LICENSE-APACHE   the two licenses movv is available under
 ```
 
 ---
+
+## Contributing
+
+Changes are made by people and AI agents and reviewed by a person before they merge; every final
+release needs a person's approval. The process, branches and security rules are in
+[CONTRIBUTING.md](CONTRIBUTING.md); rules for AI agents are in [AGENTS.md](AGENTS.md).
 
 ## Report a security problem
 
