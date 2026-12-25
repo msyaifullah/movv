@@ -2813,6 +2813,24 @@ mod tests {
         assert!(Vault::unlock_touch_id(d.path()).is_err());
     }
 
+    /// BIP39 English test vectors (from the BIP39 reference vectors): the same entropy must give
+    /// the same 12 words in every version, and those words must be accepted back.
+    #[test]
+    fn recovery_words_match_the_bip39_test_vectors() {
+        for (entropy, words) in [
+            ("00000000000000000000000000000000", "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"),
+            ("7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", "legal winner thank year wave sausage worth useful legal winner thank yellow"),
+            ("80808080808080808080808080808080", "letter advice cage absurd amount doctor acoustic avoid letter advice cage above"),
+            ("ffffffffffffffffffffffffffffffff", "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong"),
+        ] {
+            let m = bip39::Mnemonic::from_entropy_in(bip39::Language::English, &hex::decode(entropy).unwrap()).unwrap();
+            assert_eq!(m.words().collect::<Vec<_>>().join(" "), words);
+            assert_eq!(normalize_phrase(&words.to_uppercase()).unwrap().as_str(), words);
+        }
+        assert!(normalize_phrase("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon").is_err(), "bad checksum");
+        assert_eq!(generate_recovery_phrase().unwrap().split(' ').count(), 12);
+    }
+
     #[test]
     fn init_unlock_wrong_password_and_lock() {
         let d = tempfile::tempdir().unwrap();

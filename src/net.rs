@@ -15,14 +15,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use iroh::{
     Endpoint, PublicKey,
     endpoint::{Connection, RecvStream, SendStream, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
-use rand::{Rng, rngs::OsRng};
+use rand::{RngExt, rand_core::UnwrapErr, rngs::SysRng};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
@@ -116,7 +116,7 @@ enum PairMsg {
 }
 
 fn confirm_mac(key: &[u8], role: &[u8], a: &PublicKey, b: &PublicKey, msg_a: &[u8], msg_b: &[u8]) -> Vec<u8> {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac key");
+    let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("hmac key");
     m.update(b"movv-pair-confirm-");
     m.update(role);
     m.update(a.as_bytes());
@@ -132,7 +132,8 @@ pub fn spake_ids(a: &PublicKey, b: &PublicKey) -> (Identity, Identity) {
 }
 
 pub fn new_code() -> Zeroizing<String> {
-    Zeroizing::new(format!("{:06}", OsRng.gen_range(0..1_000_000u32)))
+    // Uniform over 000000-999999, from the operating system's secure random source.
+    Zeroizing::new(format!("{:06}", UnwrapErr(SysRng).random_range(0..1_000_000u32)))
 }
 
 pub fn format_code(c: &str) -> String {
@@ -874,6 +875,26 @@ mod tests {
         assert_eq!(group(s.handshake_data()).as_deref(), Some("X25519MLKEM768"));
         client.close().await;
         server.close().await;
+    }
+
+    /// Pairing between versions needs identical HMAC output. The value was recorded with movv
+    /// 0.1.0 (hmac 0.12, sha2 0.10); RFC 4231 test case 2 checks HMAC-SHA256 itself.
+    #[test]
+    fn pairing_confirmation_matches_older_versions() {
+        let a = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
+        let b = iroh::SecretKey::from_bytes(&[2u8; 32]).public();
+        let m = confirm_mac(&[7u8; 32], b"requester", &a, &b, b"spake-a", b"spake-b");
+        assert_eq!(hex::encode(m), "88e9b8f6f659d7a29a54e32a3bf38d213cc233fbe6fcd451317c2272120d2de1");
+        let mut h = <Hmac<Sha256> as KeyInit>::new_from_slice(b"Jefe").unwrap();
+        h.update(b"what do ya want for nothing?");
+        assert_eq!(hex::encode(h.finalize().into_bytes()), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    }
+
+    #[test]
+    fn pairing_codes_are_six_digits_and_vary() {
+        let codes: std::collections::BTreeSet<String> = (0..50).map(|_| new_code().to_string()).collect();
+        assert!(codes.iter().all(|c| c.len() == 6 && c.chars().all(|d| d.is_ascii_digit())));
+        assert!(codes.len() > 45, "codes come from a random source");
     }
 
     #[test]

@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "kdf": {
+    "salt": "d04731b0103eee41b14e67aa267c4b8a",
+    "m_kib": 262144,
+    "t": 3,
+    "p": 1
+  },
+  "wrapped_key": "cff7f504f2254231682efcd90ead77aceebacaa9ca0343a2635998db44aef922380a6d581ceefff2822ba4e9598c40a0b2e2423e21ccd5f5170bd33c32741bb10a709be83b822317",
+  "recovery": {
+    "kdf": {
+      "salt": "98c37a396bd88504f6b416069371592c",
+      "m_kib": 262144,
+      "t": 3,
+      "p": 1
+    },
+    "wrapped_key": "112ff16b6e11394eb400262b20472645de3f5e9bb14ad3727c51eb30d0cbc8fdcc1fa1d4b24db126fe00eb6b84ad0e7606566f22c29dd1d27d1e5d3ccfb0f73820365a66b0545188",
+    "created": 1798211668
+  }
+}
