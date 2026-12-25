@@ -9,7 +9,7 @@ repository = "https://github.com/msyaifullah/movv"
 anyhow = "1.0.105"
 argon2 = "0.5"
 blake3 = "1.8.9"
-bip39 = { version = "2", default-features = false, features = ["std", "zeroize"] }
+bip39 = { version = "3", default-features = false, features = ["std", "zeroize"] }
 chacha20poly1305 = "0.10"
 clap = { version = "4.6.10", features = ["derive"] }
 hex = "0.4.3"
