@@ -7,6 +7,13 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
+      # These crates depend on each other (digest, crypto-common, rand_core). Updated one at a
+      # time they don't fit together and main stops compiling (that happened with hmac 0.13),
+      # so they always arrive as one pull request. Majors included: tests/compat.rs and the
+      # test vectors prove old vaults and pairing still work before it can merge.
+      crypto:
+        patterns: ["argon2", "chacha20poly1305", "hmac", "sha2", "digest", "aead", "rand", "rand_core", "getrandom", "bip39", "spake2", "blake3", "zeroize"]
+        update-types: [major, minor, patch]
       rust-minor:
         update-types: [minor, patch]
   - package-ecosystem: github-actions

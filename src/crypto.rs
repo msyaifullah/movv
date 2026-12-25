@@ -14,7 +14,7 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, Payload},
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -28,15 +28,21 @@ pub const PREFIX: usize = 19;
 /// Size of one encrypted chunk on disk.
 pub const SEALED_CHUNK: u64 = (CHUNK + TAG) as u64;
 
+/// Fill with bytes from the operating system's secure random source (getrandom). There is no
+/// safe fallback if that fails, so movv stops rather than use weak randomness.
+fn os_random(b: &mut [u8]) {
+    SysRng.try_fill_bytes(b).expect("the operating system's secure random source failed");
+}
+
 pub fn random_key() -> Key {
     let mut k = Zeroizing::new([0u8; KEY_LEN]);
-    OsRng.fill_bytes(k.as_mut());
+    os_random(k.as_mut());
     k
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
-    OsRng.fill_bytes(&mut b);
+    os_random(&mut b);
     b
 }
 
@@ -91,7 +97,7 @@ pub fn seal(key: &[u8; KEY_LEN], aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>
     let cipher = XChaCha20Poly1305::new(key.into());
     let nonce = random_bytes::<24>();
     let ct = cipher
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad })
+        .encrypt(&XNonce::from(nonce), Payload { msg: plaintext, aad })
         .map_err(|_| anyhow!("encryption failed"))?;
     let mut out = Vec::with_capacity(24 + ct.len());
     out.extend_from_slice(&nonce);
@@ -103,7 +109,7 @@ pub fn open(key: &[u8; KEY_LEN], aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<
     ensure!(sealed.len() >= 24 + TAG, "ciphertext too short");
     let cipher = XChaCha20Poly1305::new(key.into());
     let pt = cipher
-        .decrypt(XNonce::from_slice(&sealed[..24]), Payload { msg: &sealed[24..], aad })
+        .decrypt(&XNonce::try_from(&sealed[..24]).map_err(|_| anyhow!("bad nonce"))?, Payload { msg: &sealed[24..], aad })
         .map_err(|_| anyhow!("decryption failed: wrong password or data was tampered with"))?;
     Ok(Zeroizing::new(pt))
 }
@@ -113,7 +119,7 @@ fn chunk_nonce(prefix: &[u8; PREFIX], counter: u32, last: bool) -> XNonce {
     n[..PREFIX].copy_from_slice(prefix);
     n[PREFIX..PREFIX + 4].copy_from_slice(&counter.to_be_bytes());
     n[23] = last as u8;
-    *XNonce::from_slice(&n)
+    XNonce::from(n)
 }
 
 /// Read until `buf` is full or EOF; returns bytes read.
