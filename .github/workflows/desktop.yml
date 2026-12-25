@@ -117,7 +117,11 @@ jobs:
             # Ad-hoc signature: not trusted by Gatekeeper, but lets the app run on Apple Silicon
             # after testers remove the quarantine flag (see INSTALL.md).
             echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
-            echo "::warning::No Apple signing secrets: building an ad-hoc signed test app."
+            # Feature flag: no DMG for unsigned test builds. Making a DMG mounts a temporary disk
+            # image, which GitHub's Mac machines sometimes refuse to eject ("Resource busy"),
+            # failing the whole build. Testers get the .zip instead. Signed builds keep the DMG.
+            echo "MAC_BUNDLES=--bundles app" >> "$GITHUB_ENV"
+            echo "::warning::No Apple signing secrets: building an ad-hoc signed test app (.zip only, no DMG)."
           fi
 
       - name: Windows signing (only if secrets are set)
@@ -146,6 +150,10 @@ jobs:
         run: npm install
 
       - uses: tauri-apps/tauri-action@v0
+        id: tauri
+        # Signed Mac builds make a DMG; if the build machine won't release its disk image, the
+        # step below tries once more.
+        continue-on-error: ${{ runner.os == 'macOS' && env.MAC_BUNDLES == '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -157,8 +165,8 @@ jobs:
 
             | System | File |
             |---|---|
-            | macOS, Apple Silicon (M1–M4) | `movv_*_aarch64.dmg`, or `movv-*-macos-apple-silicon.zip` |
-            | macOS, Intel | `movv_*_x64.dmg`, or `movv-*-macos-intel.zip` |
+            | macOS, Apple Silicon (M1–M4) | `movv-*-macos-apple-silicon.zip` (signed builds also have `movv_*_aarch64.dmg`) |
+            | macOS, Intel | `movv-*-macos-intel.zip` (signed builds also have `movv_*_x64.dmg`) |
             | Windows | `movv_*_x64-setup.exe` (or the `.msi`), or `movv-*-windows.zip` (no install) |
             | Linux | `.deb` (Ubuntu, Debian) or `.rpm` (Fedora) |
 
@@ -169,7 +177,7 @@ jobs:
             ## Install a test build (not signed yet)
 
             **macOS**
-            1. Open the DMG (or unzip the .zip).
+            1. Unzip the .zip (or open the DMG, if there is one).
             2. Drag **movv** into the **Applications** folder.
             3. Open **Terminal** and run:
                `xattr -dr com.apple.quarantine "/Applications/movv.app"`
@@ -187,7 +195,21 @@ jobs:
             `shasum -a 256 <file>` (macOS, Linux) or `Get-FileHash <file>` (Windows).
           releaseDraft: ${{ env.RELEASE_TAG == '' }}
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
-          args: ${{ matrix.args }} ${{ env.TAURI_EXTRA_ARGS }}
+          args: ${{ matrix.args }} ${{ env.MAC_BUNDLES }} ${{ env.TAURI_EXTRA_ARGS }}
+
+      - name: Retry the Mac build once (disk image was busy)
+        if: steps.tauri.outcome == 'failure'
+        shell: bash
+        working-directory: desktop
+        run: |
+          hdiutil info | awk '/^\/dev\/disk/ {print $1}' | sort -u | xargs -n1 hdiutil detach -force 2>/dev/null || true
+          sleep 20
+          npm run tauri build -- ${{ matrix.args }} ${{ env.TAURI_EXTRA_ARGS }}
+          if [ -n "$RELEASE_TAG" ]; then
+            gh release upload "$RELEASE_TAG" ${{ matrix.out }}/dmg/*.dmg --clobber --repo "${{ github.repository }}"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Zip for testers
         shell: bash
