@@ -673,11 +673,14 @@ async fn copy_item(
 ) -> Res<usize> {
     let s = shared(&state)?;
     tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-        let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
-        match file {
-            Some(f) => g.copy_file(&f, &to_dir, &to_folder, remove).map(|_| 1),
-            None => g.copy_folder(&dir, folder.as_deref().unwrap_or(""), &to_dir, &to_folder, keep_name, remove),
-        }
+        // Re-encrypting is the slow part; the vault is held only to plan and to commit.
+        let lock = || s.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = match file {
+            Some(f) => lock().plan_copy_file(&f, &to_dir, &to_folder, remove)?,
+            None => lock().plan_copy_folder(&dir, folder.as_deref().unwrap_or(""), &to_dir, &to_folder, keep_name, remove)?,
+        };
+        let ready = plan.run()?;
+        lock().commit_copy(ready)
     })
     .await
     .map_err(err)?
