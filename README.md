@@ -343,7 +343,8 @@ AGENTS.md            rules for AI agents (CLAUDE.md points to it)
 SECURITY.md          threat model, design, limits, reporting
 INSTALL.md           installing and verifying downloads
 SIGNING.md           signing installers (and enabling Touch ID)
-LICENSE-MIT, LICENSE-APACHE   the two licenses movv is available under
+LICENSE, NOTICE      the Apache 2.0 license and the credits forks must keep
+TRADEMARKS.md        how the movv name and logo may be used
 ```
 
 ---
@@ -361,13 +362,12 @@ as described in [SECURITY.md](SECURITY.md#reporting-a-vulnerability).
 
 ## License
 
-movv is free and open source, available under either of these licenses, at your option:
-
-- [Apache License, Version 2.0](LICENSE-APACHE)
-- [MIT License](LICENSE-MIT)
-
-Unless you say otherwise, any contribution you submit is offered under the same two licenses.
-The bundled IBM Plex fonts are under the [SIL Open Font License](desktop/ui/fonts/OFL.txt).
+movv is open source under the [Apache License 2.0](LICENSE), copyright Masykuri Syaifullah.
+You may use, change, share and sell it, as long as you keep the copyright and [NOTICE](NOTICE)
+credits. The license doesn't cover the **movv** name or logo: forks are welcome under their own
+name; see [TRADEMARKS.md](TRADEMARKS.md). Versions published before 0.1.0 were also offered
+under the MIT license. The bundled IBM Plex fonts are under the
+[SIL Open Font License](desktop/ui/fonts/OFL.txt).
 
 ## Roadmap
 

@@ -19,7 +19,7 @@ movv will never show ads, track you, or sell your data. Sharing between your dev
 account. Everything movv does for free today, including peer-to-peer sharing, full encryption,
 security updates and exporting your data, stays free. We will only ever charge for new things
 that cost us money to run or that exist for teams. If we offer a hosted service, its limits will
-be published from day one. movv's code is open source under MIT and Apache-2.0, so no one,
+be published from day one. movv's code is open source under Apache-2.0, so no one,
 including us, can take it away from you.
 
 ---
