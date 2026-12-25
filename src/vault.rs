@@ -206,6 +206,23 @@ fn fmt_v1() -> u8 {
     crypto::BLOB_V1
 }
 
+/// A stored file ready to be read: its key (wiped when dropped) and where it is.
+pub struct BlobReader {
+    key: Key,
+    aad: Vec<u8>,
+    size: u64,
+    path: PathBuf,
+}
+
+impl BlobReader {
+    /// Decrypt from byte `offset` (a multiple of the chunk size) to the end.
+    pub fn read_from<W: Write>(&self, offset: u64, w: W) -> Result<u64> {
+        ensure!(offset.is_multiple_of(crypto::CHUNK as u64) && offset <= self.size, "invalid resume point");
+        let src = BufReader::new(File::open(&self.path)?);
+        crypto::decrypt_from(&self.key, &self.aad, src, offset / crypto::CHUNK as u64, w)
+    }
+}
+
 /// An unfinished incoming transfer, kept so it can resume.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Partial {
@@ -1019,7 +1036,7 @@ impl Vault {
 
     /// Apply a directory update received from `sender`. Only the directory's owner may send one.
     pub fn apply_invite(&mut self, sender: &str, dir_id: &str, name: &str, owner: &str, members: BTreeMap<String, Role>) -> Result<()> {
-        self.apply_invite_named(sender, dir_id, name, owner, members, BTreeMap::new())
+        self.apply_invite_named(sender, dir_id, name, owner, members, BTreeMap::new(), BTreeSet::new())
     }
 
     /// Names of a directory's members, as this device would show them (for sending to members).
@@ -1036,6 +1053,7 @@ impl Vault {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_invite_named(
         &mut self,
         sender: &str,
@@ -1044,6 +1062,7 @@ impl Vault {
         owner: &str,
         members: BTreeMap<String, Role>,
         names: BTreeMap<String, String>,
+        folders: BTreeSet<String>,
     ) -> Result<()> {
         ensure!(sender == owner, "directory updates must come from its owner");
         ensure!(members.get(owner) == Some(&Role::Owner), "invalid membership list");
@@ -1073,7 +1092,17 @@ impl Vault {
             return Ok(());
         }
         let is_new = !self.state.dirs.contains_key(dir_id);
-        let folders = self.state.dirs.get(dir_id).map(|d| d.folders.clone()).unwrap_or_default();
+        // Keep the owner's folders (empty ones included, so the structure matches) plus any this
+        // device made itself. Folder names are checked like everything else from other devices.
+        let mut folders_here = self.state.dirs.get(dir_id).map(|d| d.folders.clone()).unwrap_or_default();
+        for f in folders.iter().take(10_000) {
+            if let Ok(f) = valid_folder(f)
+                && !f.is_empty()
+            {
+                folders_here.insert(f);
+            }
+        }
+        let folders = folders_here;
         let created = self.state.dirs.get(dir_id).map(|d| d.created).unwrap_or_else(now);
         let member_names: BTreeMap<String, String> = names
             .into_iter()
@@ -1792,11 +1821,14 @@ impl Vault {
 
     /// Decrypt from byte `offset` (a multiple of the chunk size) to the end, for resumed sends.
     pub fn read_file_from<W: Write>(&self, id: &str, offset: u64, w: W) -> Result<u64> {
+        self.open_blob(id)?.read_from(offset, w)
+    }
+
+    /// What's needed to read a stored file without holding the vault, so a slow network send
+    /// doesn't block everything else (the app's screens, other transfers).
+    pub fn open_blob(&self, id: &str) -> Result<BlobReader> {
         let f = self.state.files.get(id).ok_or_else(|| anyhow!("unknown file"))?;
-        ensure!(offset.is_multiple_of(crypto::CHUNK as u64) && offset <= f.size, "invalid resume point");
-        let key = f.key.bytes::<KEY_LEN>()?;
-        let src = BufReader::new(File::open(self.blob_path(id))?);
-        crypto::decrypt_from(&key, &crypto::blob_aad(f.fmt, id, f.size)?, src, offset / crypto::CHUNK as u64, w)
+        Ok(BlobReader { key: f.key.bytes::<KEY_LEN>()?, aad: crypto::blob_aad(f.fmt, id, f.size)?, size: f.size, path: self.blob_path(id) })
     }
 
     pub fn export_file(&mut self, id: &str, out: &Path, force: bool) -> Result<()> {
@@ -2525,6 +2557,71 @@ mod tests {
         assert!(v.receive_file(&o, &ok, &data[..]).unwrap());
         assert_eq!(v.state.files[&fid].author, e);
         assert_eq!(v.state.files[&fid].folder, "Reports");
+    }
+
+    /// Deliver everything `from` has queued for `to`, the way the network code does.
+    fn pump(from: &mut Vault, to: &mut Vault) {
+        let peer = to.me();
+        let sender = from.me();
+        let items: Vec<Outgoing> = from.state.outbox.iter().filter(|o| o.peer() == peer).cloned().collect();
+        for item in items {
+            match &item {
+                Outgoing::Invite { dir, .. } => {
+                    let d = from.state.dirs[dir].clone();
+                    to.apply_invite_named(&sender, dir, &d.name, &d.owner, d.members.clone(), from.member_names(dir), d.folders.clone()).unwrap();
+                }
+                Outgoing::File { file, .. } => {
+                    let inc = from.outgoing(file, &peer).unwrap();
+                    let mut data = Vec::new();
+                    from.read_file(file, &mut data).unwrap();
+                    to.receive_file(&sender, &inc, &data[..]).unwrap();
+                }
+                Outgoing::Leave { dir, .. } => {
+                    to.receive_leave(&sender, dir).unwrap();
+                    from.state.left_dirs.remove(dir);
+                }
+                _ => {}
+            }
+            from.state.outbox.retain(|o| o != &item);
+        }
+    }
+
+    /// Every path a member sees in a directory: folders (with a trailing /) and files.
+    fn tree(v: &Vault, dir: &str) -> Vec<String> {
+        let mut out: Vec<String> = v.folders(dir).into_iter().map(|f| format!("{f}/")).collect();
+        out.extend(v.state.files.values().filter(|f| f.dir == dir).map(|f| join_folder(&f.folder, &f.name)));
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn folders_survive_sharing_leaving_and_sharing_again() {
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut owner = Vault::init(d1.path(), PW, "Owner").unwrap();
+        let mut member = Vault::init(d2.path(), PW, "Member").unwrap();
+        let (oi, mi) = (owner.me(), member.me());
+        owner.trust(&mi, "Member").unwrap();
+        member.trust(&oi, "Owner").unwrap();
+        let dir = owner.create_dir("Team").unwrap();
+        owner.create_folder(&dir, "directoryA/sub1").unwrap();
+        owner.create_text_file(&dir, "directoryA/sub2", "file.xyz.txt", "hello").unwrap();
+        let expect = vec!["directoryA/", "directoryA/sub1/", "directoryA/sub2/", "directoryA/sub2/file.xyz.txt"];
+        assert_eq!(tree(&owner, &dir), expect);
+
+        owner.add_member(&dir, &mi, Role::Editor).unwrap();
+        pump(&mut owner, &mut member);
+        assert_eq!(tree(&member, &dir), expect, "first share keeps the structure, empty folders too");
+
+        // The member removes the shared directory (leaves); the owner is told.
+        member.delete_dir(&dir).unwrap();
+        assert!(!member.state.dirs.contains_key(&dir));
+        pump(&mut member, &mut owner);
+        assert!(!owner.state.dirs[&dir].members.contains_key(&mi));
+
+        // The owner shares it again: same structure, not flattened.
+        owner.add_member(&dir, &mi, Role::Editor).unwrap();
+        pump(&mut owner, &mut member);
+        assert_eq!(tree(&member, &dir), expect, "sharing again restores the same structure");
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! * `movv/xfer/1` — directory updates and files. Connections from devices that are
 //!   not on the trusted list are refused before any data is read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -372,6 +372,9 @@ enum Xfer {
         members: BTreeMap<String, Role>,
         #[serde(default)]
         names: BTreeMap<String, String>,
+        /// The owner's folders, so empty ones appear on members too. Older versions ignore it.
+        #[serde(default)]
+        folders: BTreeSet<String>,
     },
     /// A signed file version. The receiver answers with a `Reply` before any data is sent.
     File(Incoming),
@@ -471,8 +474,8 @@ impl XferHandler {
             };
             let msg: Xfer = read_msg(&mut recv, STEP).await?;
             let res: Result<bool> = match msg {
-                Xfer::Invite { dir, name, owner, members, names } => {
-                    lock(&self.vault).apply_invite_named(&peer, &dir, &name, &owner, members, names).map(|_| true)
+                Xfer::Invite { dir, name, owner, members, names, folders } => {
+                    lock(&self.vault).apply_invite_named(&peer, &dir, &name, &owner, members, names, folders).map(|_| true)
                 }
                 Xfer::Receipt(r) => lock(&self.vault).receive_receipt(&peer, r).map(|_| true),
                 Xfer::Leave { dir } => lock(&self.vault).receive_leave(&peer, &dir).map(|_| true),
@@ -553,6 +556,7 @@ async fn send_item(v: &Shared, conn: &Connection, peer: &str, item: &Outgoing) -
                     owner: d.owner.clone(),
                     members: d.members.clone(),
                     names: g.member_names(dir),
+                    folders: d.folders.clone(),
                 })
             };
             let Some(m) = msg else { return Ok(Sent::Gone) };
@@ -568,7 +572,7 @@ async fn send_item(v: &Shared, conn: &Connection, peer: &str, item: &Outgoing) -
             let me = lock(v).me();
             let mut members = BTreeMap::new();
             members.insert(me.clone(), Role::Owner);
-            write_msg(&mut send, &Xfer::Invite { dir: dir.clone(), name: name.clone(), owner: me, members, names: BTreeMap::new() }).await?;
+            write_msg(&mut send, &Xfer::Invite { dir: dir.clone(), name: name.clone(), owner: me, members, names: BTreeMap::new(), folders: BTreeSet::new() }).await?;
             send.finish()?;
         }
         Outgoing::Leave { dir, .. } => {
@@ -586,7 +590,9 @@ async fn send_item(v: &Shared, conn: &Connection, peer: &str, item: &Outgoing) -
                     let (vv, fid) = (v.clone(), file.clone());
                     tokio::task::spawn_blocking(move || -> Result<()> {
                         let mut w = SyncIoBridge::new(send);
-                        lock(&vv).read_file_from(&fid, offset, &mut w)?;
+                        // Hold the vault only long enough to get the file's key, not while sending.
+                        let blob = lock(&vv).open_blob(&fid)?;
+                        blob.read_from(offset, &mut w)?;
                         let mut send = w.into_inner();
                         send.finish()?;
                         Ok(())

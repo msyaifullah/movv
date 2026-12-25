@@ -284,7 +284,7 @@ async fn recovery_save(state: State<'_, App>) -> Res<()> {
 }
 
 /// Save the waiting phrase to a file the user picked (readable only by them on macOS and Linux).
-#[tauri::command]
+#[tauri::command(async)]
 fn recovery_export(state: State<'_, App>, path: String) -> Res<()> {
     let phrase = state.pending_phrase.lock().unwrap().clone().ok_or("Start again: no recovery phrase is waiting.")?;
     let mut text = Zeroizing::new(String::from("movv recovery phrase\n\nAnyone with these 12 words can open your movv vault. Keep this file private.\n\n"));
@@ -303,7 +303,7 @@ fn recovery_export(state: State<'_, App>, path: String) -> Res<()> {
     with(&state, |v| v.audit("recovery_phrase_exported", format!("saved to {path}")))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn recovery_cancel(state: State<'_, App>) {
     state.pending_phrase.lock().unwrap().take();
 }
@@ -415,7 +415,7 @@ struct Settings {
     version: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_settings(app: AppHandle) -> Res<Settings> {
     let p = load_prefs(&app);
     Ok(Settings {
@@ -426,7 +426,7 @@ fn get_settings(app: AppHandle) -> Res<Settings> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_settings(app: AppHandle, keep_running: bool, lock_minutes: u32, start_at_login: bool) -> Res<()> {
     let allowed = [0, 5, 15, 30, 60, 240];
     if !allowed.contains(&lock_minutes) {
@@ -488,7 +488,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn home(state: State<'_, App>) -> Res<Vec<DirSummary>> {
     with(&state, |v| {
         let mut out: Vec<DirSummary> = v.state.dirs.keys().map(|id| summary(v, id)).collect();
@@ -497,7 +497,7 @@ fn home(state: State<'_, App>) -> Res<Vec<DirSummary>> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn dir(state: State<'_, App>, id: String, folder: Option<String>) -> Res<DirView> {
     with(&state, |v| {
         let d = v.state.dirs.get(&id).ok_or_else(|| anyhow::anyhow!("That directory no longer exists."))?;
@@ -564,33 +564,33 @@ struct NoticeList {
     items: Vec<Notice>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn notices(state: State<'_, App>) -> Res<NoticeList> {
     with(&state, |v| Ok(NoticeList { unread: v.unread_notices(), items: v.state.notices.iter().rev().cloned().collect() }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn mark_read(state: State<'_, App>, ids: Vec<u64>) -> Res<()> {
     with(&state, |v| v.mark_read(&ids))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_notices(state: State<'_, App>) -> Res<()> {
     with(&state, |v| v.clear_notices())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_notice_prefs(state: State<'_, App>) -> Res<NoticePrefs> {
     with(&state, |v| Ok(v.state.settings.notices.clone()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_notice_prefs(state: State<'_, App>, prefs: NoticePrefs) -> Res<()> {
     with(&state, |v| v.set_notice_prefs(prefs))
 }
 
 /// Every file in the vault (newest first), or only temporary ones: the "All items" and "Received" views.
-#[tauri::command]
+#[tauri::command(async)]
 fn all_files(state: State<'_, App>, temporary: bool) -> Res<Vec<FileView>> {
     with(&state, |v| {
         let mut out: Vec<FileView> =
@@ -602,7 +602,7 @@ fn all_files(state: State<'_, App>, temporary: bool) -> Res<Vec<FileView>> {
 }
 
 /// The last audit entries that mention a file.
-#[tauri::command]
+#[tauri::command(async)]
 fn file_activity(state: State<'_, App>, file: String) -> Res<Vec<AuditEntry>> {
     with(&state, |v| {
         let f = v.state.files.get(&file).ok_or_else(|| anyhow::anyhow!("That file no longer exists."))?;
@@ -618,7 +618,7 @@ fn file_activity(state: State<'_, App>, file: String) -> Res<Vec<AuditEntry>> {
 }
 
 /// Copy a secret value; it is cleared from the clipboard after 30 seconds if nothing else was copied since.
-#[tauri::command]
+#[tauri::command(async)]
 fn copy_secret(app: AppHandle, text: String) -> Res<()> {
     let text = Zeroizing::new(text);
     app.clipboard().write_text(text.to_string()).map_err(err)?;
@@ -642,7 +642,7 @@ struct Target {
 }
 
 /// Directories this device can add files to (places to copy or move something into).
-#[tauri::command]
+#[tauri::command(async)]
 fn targets(state: State<'_, App>) -> Res<Vec<Target>> {
     with(&state, |v| {
         let me = v.me();
@@ -684,7 +684,7 @@ async fn copy_item(
     .map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_dir(state: State<'_, App>, name: String) -> Res<String> {
     with(&state, |v| v.create_dir(&name))
 }
@@ -717,7 +717,7 @@ async fn add_folder(state: State<'_, App>, dir: String, folder: String, path: St
     .map_err(err)?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_folder(state: State<'_, App>, dir: String, folder: String) -> Res<String> {
     with(&state, |v| {
         let f = v.create_folder(&dir, &folder)?;
@@ -752,13 +752,13 @@ struct TextView {
     edited_at: Option<u64>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_text(state: State<'_, App>, dir: String, folder: String, name: String, content: String) -> Res<String> {
     let content = Zeroizing::new(content);
     with(&state, |v| v.create_text_file(&dir, &folder, &name, &content))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_text(state: State<'_, App>, file: String) -> Res<TextView> {
     with(&state, |v| {
         let f = v.state.files.get(&file).ok_or_else(|| anyhow::anyhow!("That file no longer exists."))?.clone();
@@ -780,43 +780,43 @@ fn read_text(state: State<'_, App>, file: String) -> Res<TextView> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_text(state: State<'_, App>, file: String, content: String, base_version: u64) -> Res<u64> {
     let content = Zeroizing::new(content);
     with(&state, |v| v.update_text(&file, &content, base_version))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn keep_file(state: State<'_, App>, file: String) -> Res<()> {
     with(&state, |v| v.keep_file(&file))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_file(state: State<'_, App>, file: String) -> Res<()> {
     with(&state, |v| v.delete_file(&file))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_dir(state: State<'_, App>, dir: String) -> Res<()> {
     with(&state, |v| v.delete_dir(&dir))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_folder(state: State<'_, App>, dir: String, folder: String) -> Res<usize> {
     with(&state, |v| v.delete_folder(&dir, &folder))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn share(state: State<'_, App>, dir: String, device: String, role: String) -> Res<()> {
     with(&state, |v| v.add_member(&dir, &device, role.parse()?))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn unshare(state: State<'_, App>, dir: String, device: String) -> Res<()> {
     with(&state, |v| v.remove_member(&dir, &device))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn devices(state: State<'_, App>) -> Res<Vec<DeviceView>> {
     with(&state, |v| {
         let mut out: Vec<DeviceView> = v
@@ -835,7 +835,7 @@ fn devices(state: State<'_, App>) -> Res<Vec<DeviceView>> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn untrust(state: State<'_, App>, device: String) -> Res<()> {
     with(&state, |v| v.untrust(&device))
 }
@@ -898,13 +898,13 @@ async fn pair_code(state: State<'_, App>, code: String) -> Res<()> {
     tx.send(code).await.map_err(|_| "The pairing request has ended.".to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn pair_cancel(state: State<'_, App>) -> Res<()> {
     *state.pair_tx.lock().unwrap() = None;
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn audit(state: State<'_, App>) -> Res<AuditView> {
     with(&state, |v| {
         Ok(match v.audit_entries() {
