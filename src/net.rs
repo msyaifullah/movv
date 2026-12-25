@@ -143,7 +143,22 @@ pub fn format_code(c: &str) -> String {
 #[derive(Debug)]
 pub struct PairWindow {
     pub open_until: Option<Instant>,
+    /// Failed code checks since the window opened, counted across all connections.
     pub failures: u32,
+    /// A pairing session is in progress. Only one runs at a time, so an attacker can't open
+    /// many connections and guess codes in parallel.
+    pub busy: bool,
+}
+
+/// Clears the busy flag when a pairing session ends, however it ends.
+struct SessionGuard(Arc<Mutex<PairWindow>>);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut w) = self.0.lock() {
+            w.busy = false;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -163,6 +178,19 @@ impl PairHandler {
     fn window_open(&self) -> bool {
         let w = self.window.lock().unwrap();
         w.open_until.is_some_and(|t| Instant::now() < t) && w.failures < PAIR_MAX_FAILURES
+    }
+
+    /// Start a session if the window is open and no other session is running.
+    fn try_start(&self) -> Result<SessionGuard, &'static str> {
+        let mut w = self.window.lock().unwrap();
+        if !(w.open_until.is_some_and(|t| Instant::now() < t) && w.failures < PAIR_MAX_FAILURES) {
+            return Err("this device is not accepting pairing requests right now");
+        }
+        if w.busy {
+            return Err("another device is pairing right now; try again in a few minutes");
+        }
+        w.busy = true;
+        Ok(SessionGuard(self.window.clone()))
     }
 
     fn close_window(&self) {
@@ -185,13 +213,16 @@ impl PairHandler {
         let PairMsg::Hello { name } = read_msg(&mut recv, STEP).await? else { bail!("protocol error") };
         let name = crate::vault::valid_name(&name).unwrap_or_else(|_| "Unnamed device".into());
 
-        if !self.window_open() {
-            lock(&self.vault).audit("pair_request_refused", format!("{name} ({}): pairing not open", short(&peer.to_string())))?;
-            write_msg(&mut send, &PairMsg::Closed { reason: "this device is not accepting pairing requests right now".into() }).await?;
-            send.finish()?;
-            conn.closed().await;
-            return Ok(());
-        }
+        let _session = match self.try_start() {
+            Ok(g) => g,
+            Err(reason) => {
+                lock(&self.vault).audit("pair_request_refused", format!("{name} ({}): {reason}", short(&peer.to_string())))?;
+                write_msg(&mut send, &PairMsg::Closed { reason: reason.into() }).await?;
+                send.finish()?;
+                conn.closed().await;
+                return Ok(());
+            }
+        };
 
         let code = new_code();
         {
@@ -652,7 +683,7 @@ pub struct Service {
 impl Service {
     pub async fn start(v: Shared, notify: Notify) -> Result<Service> {
         let ep = endpoint(&v).await?;
-        let window = Arc::new(Mutex::new(PairWindow { open_until: None, failures: 0 }));
+        let window = Arc::new(Mutex::new(PairWindow { open_until: None, failures: 0, busy: false }));
         let router = Router::builder(ep.clone())
             .accept(ALPN_PAIR, PairHandler { vault: v.clone(), window: window.clone(), notify: notify.clone() })
             .accept(ALPN_XFER, XferHandler { vault: v.clone(), notify: notify.clone(), active: Default::default() })
@@ -697,5 +728,61 @@ impl Service {
     pub async fn shutdown(self) {
         self.background.abort();
         let _ = self.router.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handler() -> (PairHandler, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let v = Vault::init(d.path(), "correct horse battery", "Me").unwrap();
+        let h = PairHandler {
+            vault: Arc::new(Mutex::new(v)),
+            window: Arc::new(Mutex::new(PairWindow { open_until: None, failures: 0, busy: false })),
+            notify: Arc::new(|_| {}),
+        };
+        (h, d)
+    }
+
+    /// movv's connections use iroh's default TLS settings (`endpoint()` sets no crypto
+    /// provider), which with iroh 1.7's default `tls-ring-ml-kem` feature negotiate the hybrid
+    /// post-quantum key exchange X25519MLKEM768. This fails if a dependency change ever drops it.
+    #[tokio::test]
+    async fn connections_negotiate_hybrid_post_quantum_key_exchange() {
+        const ALPN: &[u8] = b"movv/test/pq";
+        let server = Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let client = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let (c, s) = tokio::join!(async { client.connect(server.addr(), ALPN).await.unwrap() }, async {
+            server.accept().await.unwrap().await.unwrap()
+        });
+        let group = |hd: Option<Box<dyn std::any::Any>>| {
+            hd.and_then(|d| d.downcast::<noq::crypto::rustls::HandshakeData>().ok())
+                .and_then(|d| d.negotiated_key_exchange_group)
+                .map(|g| format!("{g:?}"))
+        };
+        assert_eq!(group(c.handshake_data()).as_deref(), Some("X25519MLKEM768"));
+        assert_eq!(group(s.handshake_data()).as_deref(), Some("X25519MLKEM768"));
+        client.close().await;
+        server.close().await;
+    }
+
+    #[test]
+    fn pairing_runs_one_session_at_a_time_and_caps_failures() {
+        let (h, _d) = handler();
+        assert!(h.try_start().is_err(), "closed window refuses");
+        h.window.lock().unwrap().open_until = Some(Instant::now() + PAIR_WINDOW);
+        let first = h.try_start().expect("first session starts");
+        assert!(h.try_start().is_err(), "a second, parallel session is refused");
+        drop(first);
+        let again = h.try_start().expect("free again once the first ends");
+        // Failures count across sessions; after the cap the window closes for everyone.
+        for _ in 0..PAIR_MAX_FAILURES {
+            h.fail();
+        }
+        drop(again);
+        assert!(!h.window_open());
+        assert!(h.try_start().is_err());
     }
 }

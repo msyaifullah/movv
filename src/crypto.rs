@@ -48,9 +48,26 @@ pub struct KdfParams {
     pub p: u32,
 }
 
+/// Argon2id memory for new keys: 256 MiB. Measured at about 0.5 s on a 2-core machine;
+/// older vaults used 64 MiB and are upgraded the next time they're unlocked.
+pub const KDF_M_KIB: u32 = 256 * 1024;
+pub const KDF_T: u32 = 3;
+pub const KDF_P: u32 = 1;
+
+/// Tests create many vaults, so they use less memory; the format and code path are the same.
+#[cfg(not(test))]
+const DEFAULT_M_KIB: u32 = KDF_M_KIB;
+#[cfg(test)]
+const DEFAULT_M_KIB: u32 = 32 * 1024;
+
 impl KdfParams {
     pub fn new_default() -> Self {
-        Self { salt: hex::encode(random_bytes::<16>()), m_kib: 64 * 1024, t: 3, p: 1 }
+        Self { salt: hex::encode(random_bytes::<16>()), m_kib: DEFAULT_M_KIB, t: KDF_T, p: KDF_P }
+    }
+
+    /// Whether these settings are weaker than what new keys get today.
+    pub fn needs_upgrade(&self) -> bool {
+        self.m_kib < DEFAULT_M_KIB || self.t < KDF_T
     }
 }
 
@@ -172,6 +189,26 @@ pub fn decrypt_stream<R: Read, W: Write>(key: &[u8; KEY_LEN], aad: &[u8], mut r:
     Ok(total)
 }
 
+/// Stored-file format 1: AAD is the file id alone (files written before format 2 still open).
+pub const BLOB_V1: u8 = 1;
+/// Stored-file format 2: AAD binds a format label, the file id and the declared size.
+pub const BLOB_V2: u8 = 2;
+
+/// The associated data every chunk of a stored file is sealed with.
+pub fn blob_aad(fmt: u8, id: &str, size: u64) -> Result<Vec<u8>> {
+    match fmt {
+        BLOB_V1 => Ok(id.as_bytes().to_vec()),
+        BLOB_V2 => {
+            let mut a = b"movv-blob-v2\0".to_vec();
+            a.extend_from_slice(&(id.len() as u16).to_be_bytes());
+            a.extend_from_slice(id.as_bytes());
+            a.extend_from_slice(&size.to_be_bytes());
+            Ok(a)
+        }
+        _ => bail!("unsupported file format {fmt}; update movv"),
+    }
+}
+
 /// How many chunks a file of `size` bytes is split into (an empty file still has one).
 pub fn chunk_count(size: u64) -> u64 {
     if size == 0 { 1 } else { size.div_ceil(CHUNK as u64) }
@@ -244,6 +281,14 @@ impl<W: Write> ChunkWriter<W> {
         Ok(())
     }
 
+    /// Stop after whole non-final chunks, without sealing the last one, and hand back the
+    /// writer. Used when re-encrypting the verified part of an unfinished transfer.
+    pub fn pause(mut self) -> Result<W> {
+        ensure!(self.buf.is_empty(), "can only pause on a chunk boundary");
+        self.w.flush()?;
+        Ok(self.w)
+    }
+
     /// Seal the last chunk. Fails if fewer or more bytes arrived than declared.
     pub fn finish(mut self) -> Result<W> {
         let expect = self.size - self.last * CHUNK as u64;
@@ -271,6 +316,36 @@ pub fn replay_chunks<R: Read>(key: &[u8; KEY_LEN], aad: &[u8], mut r: R, chunks:
         sink(&pt);
     }
     Ok(prefix)
+}
+
+/// Verify the first `chunks` chunks of a partial file under `old_key` and re-encrypt them
+/// under `new_key` with a fresh random prefix. Resuming then continues under the new key, so
+/// no (key, nonce) pair is ever used for two different chunks, even if the sender sends
+/// different bytes the second time or the last chunk had already been sealed.
+pub fn rekey_chunks<R: Read, W: Write>(
+    old_key: &[u8; KEY_LEN],
+    new_key: &[u8; KEY_LEN],
+    aad: &[u8],
+    r: R,
+    chunks: u64,
+    size: u64,
+    w: W,
+) -> Result<W> {
+    ensure!(chunks < chunk_count(size), "nothing left to resume");
+    let mut out = ChunkWriter::create(new_key, aad, size, w)?;
+    let mut err = None;
+    replay_chunks(old_key, aad, r, chunks, |b| {
+        if err.is_none()
+            && let Err(e) = out.write(b)
+        {
+            err = Some(e);
+        }
+    })?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    ensure!(out.next == chunks, "re-encryption stopped early");
+    out.pause()
 }
 
 /// Decrypt starting at chunk `start` (so a transfer can resume from that point).
@@ -363,6 +438,47 @@ mod tests {
         let mut w = ChunkWriter::create(&k, b"f", 10, &mut out).unwrap();
         w.write(b"12345").unwrap();
         assert!(w.finish().is_err());
+    }
+
+    #[test]
+    fn release_kdf_settings() {
+        assert_eq!((KDF_M_KIB, KDF_T, KDF_P), (256 * 1024, 3, 1));
+        // A vault from before this change (64 MiB) is below the release default.
+        const { assert!(64 * 1024 < KDF_M_KIB) };
+        let old = KdfParams { salt: "00".repeat(16), m_kib: 19 * 1024, t: 2, p: 1 };
+        assert!(old.needs_upgrade());
+        assert!(!KdfParams::new_default().needs_upgrade());
+        // Settings below the floor are refused rather than used.
+        let weak = KdfParams { salt: "00".repeat(16), m_kib: 8 * 1024, t: 1, p: 1 };
+        assert!(derive_key(b"pw", &weak).is_err());
+    }
+
+    #[test]
+    fn rekey_keeps_plaintext_and_changes_every_chunk() {
+        let k1 = random_key();
+        let k2 = random_key();
+        let data: Vec<u8> = (0..(3 * CHUNK + 9)).map(|i| (i % 211) as u8).collect();
+        let mut old = Vec::new();
+        let mut w = ChunkWriter::create(&k1, b"id", data.len() as u64, &mut old).unwrap();
+        w.write(&data[..2 * CHUNK + 5]).unwrap();
+        drop(w);
+        let mut fresh = rekey_chunks(&k1, &k2, b"id", &old[..], 2, data.len() as u64, Vec::new()).unwrap();
+        assert_eq!(fresh.len(), PREFIX + 2 * SEALED_CHUNK as usize);
+        assert_ne!(fresh[..PREFIX], old[..PREFIX]);
+        for i in 0..2 {
+            let s = PREFIX + i * SEALED_CHUNK as usize;
+            assert_ne!(fresh[s..s + 32], old[s..s + 32]);
+        }
+        let prefix: [u8; PREFIX] = fresh[..PREFIX].try_into().unwrap();
+        let mut w = ChunkWriter::resume(&k2, b"id", prefix, data.len() as u64, 2, &mut fresh);
+        w.write(&data[2 * CHUNK..]).unwrap();
+        w.finish().unwrap();
+        let mut out = Vec::new();
+        decrypt_stream(&k2, b"id", &fresh[..], &mut out).unwrap();
+        assert_eq!(out, data);
+        // The wrong old key, or nothing left to resume, is refused.
+        assert!(rekey_chunks(&k2, &k1, b"id", &old[..], 2, data.len() as u64, Vec::new()).is_err());
+        assert!(rekey_chunks(&k1, &k2, b"id", &old[..], 4, data.len() as u64, Vec::new()).is_err());
     }
 
     #[test]

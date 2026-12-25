@@ -1,0 +1,39 @@
+# Checks every push and pull request: tests, lints and known-vulnerable dependencies.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Tests
+        run: cargo test -p movv
+      - name: Clippy
+        run: cargo clippy -p movv --all-targets -- -D warnings
+      - name: Known vulnerabilities (cargo audit)
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+
+  # The Touch ID code only compiles on macOS.
+  macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (macOS)
+        run: cargo clippy -p movv --all-targets -- -D warnings
+      - name: Tests (macOS)
+        run: cargo test -p movv

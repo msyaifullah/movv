@@ -52,6 +52,45 @@ codesign --verify --deep --strict --verbose=2 /Applications/movv.app
 spctl --assess --type execute --verbose=4 /Applications/movv.app   # "accepted, source=Notarized Developer ID"
 ```
 
+### Enabling Touch ID unlock (optional)
+
+Touch ID unlock keeps a key in the macOS **data-protection keychain**. Apple only lets an app use
+it if the app is signed with your Developer ID **and** carries a provisioning profile that
+authorises its keychain access. Without these, movv reports that Touch ID isn't available, and
+the password works as usual. These steps aren't automated in the workflow yet, and Touch ID
+hasn't been tested on a signed build yet. Please report what you find.
+
+1. At developer.apple.com → Identifiers → **+** → App IDs → App: register the bundle ID
+   `app.movv.desktop` (no extra capabilities are needed).
+2. Profiles → **+** → **Developer ID** (under Distribution, macOS) → choose that App ID and your
+   Developer ID certificate → download `movv.provisionprofile`.
+3. Create `desktop/src-tauri/Entitlements.plist` (replace `TEAMID`):
+
+   ```xml
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0"><dict>
+     <key>com.apple.application-identifier</key><string>TEAMID.app.movv.desktop</string>
+     <key>com.apple.developer.team-identifier</key><string>TEAMID</string>
+     <key>keychain-access-groups</key><array><string>TEAMID.app.movv.desktop</string></array>
+   </dict></plist>
+   ```
+
+4. In `desktop/src-tauri/tauri.conf.json`, under `bundle.macOS`, add
+   `"entitlements": "Entitlements.plist"` and
+   `"files": { "embedded.provisionprofile": "movv.provisionprofile" }`,
+   and put the profile next to `tauri.conf.json`.
+5. Build and sign as above, then check:
+
+   ```sh
+   codesign -d --entitlements - /Applications/movv.app   # shows the three entitlements
+   ```
+
+   In movv: **Settings → Security → Unlock with Touch ID → Turn on**.
+
+Don't add these entitlements to ad-hoc (test) builds: macOS can refuse to launch an app whose
+restricted entitlements aren't backed by a matching profile.
+
 ---
 
 ## Windows: sign the installer

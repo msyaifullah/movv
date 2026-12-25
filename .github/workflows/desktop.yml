@@ -28,6 +28,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Core tests
         run: cargo test --release -p movv
+      - name: Known vulnerabilities (cargo audit)
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
 
   build:
     needs: test

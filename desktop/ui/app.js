@@ -308,6 +308,11 @@ function renderUnlock(message) {
     h('h1', {}, 'Welcome back'),
     h('p', {}, 'Your vault is locked. Your files and trusted devices are encrypted with your password.'),
     h('div', { class: 'field' }, h('label', { class: 'lbl', for: 'unlock-pw' }, 'Password'), pw), err, btn,
+    S.status && S.status.touchid ? h('button', { class: 'btn big', type: 'button', onclick: async (e) => {
+      const b = e.currentTarget; err.textContent = ''; b.disabled = true; b.textContent = 'Waiting for Touch ID…';
+      try { await invoke('unlock_touchid'); await refreshStatus(); S.route = { view: 'home' }; S.back = []; S.fwd = []; render(); }
+      catch (x) { err.textContent = String(x); b.disabled = false; b.textContent = 'Unlock with Touch ID'; }
+    } }, 'Unlock with Touch ID') : null,
     S.status && S.status.has_recovery ? h('button', { class: 'linkbtn', type: 'button', onclick: () => renderRecover() }, 'Forgot your password? Use your recovery phrase')
       : h('div', { class: 'hint center' }, 'This vault has no recovery phrase, so a forgotten password can’t be reset.'));
   S.takeover = false;
@@ -385,6 +390,23 @@ function recoveryStartModal() {
     h('p', {}, has ? 'You’ll get 12 new words. Once you confirm them, the old phrase stops working.' : 'You’ll get 12 words that can reset your password if you forget it.', ' Enter your password to continue.'),
     h('div', { class: 'field' }, h('label', { class: 'lbl', for: 'rp-pw' }, 'Vault password'), pw), err,
     h('div', { class: 'foot' }, h('button', { class: 'btn big', type: 'button', onclick: closeModal }, 'Cancel'), btn)));
+}
+function touchIdModal() {
+  const pw = h('input', { class: 'input', id: 'ti-pw', type: 'password', autocomplete: 'current-password' });
+  const err = h('div', { class: 'error', 'aria-live': 'polite' });
+  const btn = h('button', { class: 'btn primary big', type: 'submit' }, 'Turn on');
+  openModal(h('form', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Turn on Touch ID unlock', onsubmit: async (e) => {
+    e.preventDefault(); err.textContent = '';
+    if (!pw.value) { err.textContent = 'Enter your password.'; return; }
+    btn.disabled = true; btn.textContent = 'Turning on…';
+    try { await invoke('set_touchid', { on: true, password: pw.value }); pw.value = ''; closeModal(); await refreshStatus(); toast('Touch ID unlock is on.'); render(); }
+    catch (x) { err.textContent = cap(x); btn.disabled = false; btn.textContent = 'Turn on'; pw.select(); }
+  } },
+    h('h2', {}, 'Turn on Touch ID unlock'),
+    h('p', {}, 'Anyone whose fingerprint is enrolled on this Mac will be able to unlock the vault here. Your password keeps working. Enter it to continue.'),
+    h('div', { class: 'field' }, h('label', { class: 'lbl', for: 'ti-pw' }, 'Vault password'), pw), err,
+    h('div', { class: 'foot' }, h('button', { class: 'btn big', type: 'button', onclick: closeModal }, 'Cancel'), btn)));
+  pw.focus();
 }
 function renderRecover() {
   S.takeover = true;
@@ -1322,7 +1344,14 @@ async function viewSettings() {
         h('div', { class: 'hint' }, 'While locked, nothing can be read and movv can’t receive files. To receive while you’re away, choose a longer time.')), lockSel),
       h('div', { class: 'setting' }, h('div', { class: 'grow' }, h('div', { class: 'lbl' }, 'Recovery phrase'),
         h('div', { class: 'hint' }, st.has_recovery ? 'Set up. If you forget your password, choose “Forgot your password?” on the unlock screen and enter your 12 words.' : 'Not set up. If you forget your password, your files can’t be recovered.')),
-        h('button', { class: 'btn' + (st.has_recovery ? '' : ' primary'), onclick: recoveryStartModal }, st.has_recovery ? 'Make a new phrase' : 'Set up')));
+        h('button', { class: 'btn' + (st.has_recovery ? '' : ' primary'), onclick: recoveryStartModal }, st.has_recovery ? 'Make a new phrase' : 'Set up')),
+      st.touchid_supported ? h('div', { class: 'setting' }, h('div', { class: 'grow' }, h('div', { class: 'lbl' }, 'Unlock with Touch ID'),
+        h('div', { class: 'hint' }, st.touchid
+          ? 'On for this Mac. Your password still works. If fingerprints change, Touch ID stops working until you turn it on again.'
+          : 'Off. When on, a key kept in this Mac’s keychain behind Touch ID can unlock the vault. It never leaves this Mac. Needs a signed copy of movv.')),
+        h('button', { class: 'btn', onclick: st.touchid
+          ? async () => { try { await invoke('set_touchid', { on: false }); await refreshStatus(); toast('Touch ID unlock is off.'); render(); } catch (e) { fail(e); } }
+          : touchIdModal }, st.touchid ? 'Turn off' : 'Turn on')) : null);
   } else if (tab === 'device') {
     body = h('section', { class: 'card settings narrow', 'aria-label': 'This device' }, h('h2', { class: 'ch' }, 'This device'),
       h('div', { class: 'setting' }, h('div', { class: 'grow' }, h('div', { class: 'lbl' }, 'Name'), h('div', { class: 'hint' }, st.device_name || ''))),

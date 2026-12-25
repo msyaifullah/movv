@@ -1,77 +1,307 @@
 # movv
 
-Secure peer-to-peer file sharing for family and teams, written in Rust.
-A desktop app for **macOS, Windows and Linux**, plus a `movv` command-line tool.
-Both use the same core.
+**Private file sharing between your own devices and the people you trust.**
+Files are encrypted on your computer and go straight to the other device. No company, server
+or relay can read them. A desktop app for **macOS, Windows and Linux**, and a command-line
+tool, written in Rust.
 
 ![movv shared directory](docs/screenshots/directory.png)
 
-- **Encrypted vault**: everything on disk is encrypted with a key from your password.
-- **12-word recovery phrase**: like a crypto wallet. If you forget your password, the
-  12 words open the vault and let you set a new one.
-- **Direct device-to-device**: no server stores your files. Works on the same Wi-Fi
-  and across countries (direct when possible, encrypted relay otherwise).
-- **6-digit pairing**: a new device must be approved once with a code. After that it
-  is trusted and can reconnect any time. Untrusted devices are refused.
-- **Personal and shared directories, with folders**: shared directories have one owner;
-  members are viewers or editors. Add single files or whole folders.
-- **Share straight from My vault**: share a file or folder from your personal vault into a
-  new or existing shared directory without exporting it. Or create a directory, keep it
-  personal, and share it later.
-- **Owner relay**: members don't all need to pair with each other. The owner passes files on,
-  and every file is signed by its author, so a relay can't change or fake it.
-- **Resumable transfers**: if a big transfer is interrupted, it continues where it stopped.
-- **Runs in the background**: closing the window keeps movv in the menu bar (Mac) or system
-  tray (Windows, Linux) so files keep arriving. Optional start at login.
-- **Write and edit files in the app**: `.env`, JSON, YAML, XML, Markdown, TOML, INI and code,
-  edited in memory and saved encrypted. Every save is a new version that syncs to members.
-- **Secrets like a password manager**: a `.env` file shows as a list of variables, each hidden
-  until you reveal it, with a copy button. Copied values are cleared from the clipboard after 30 seconds.
-- **Notifications**: see when your files are delivered, opened or saved by others, when a shared
-  file changes, and when a device asks to connect, in the app and as desktop alerts.
-- **Temporary copies**: files you receive are deleted after 7 days unless you keep them.
-- **Audit history**: every action is recorded in a signed, hash-chained, encrypted log.
+> **Status: early software (0.1), not independently audited.** movv is built from standard,
+> widely reviewed cryptography and its design is documented in full below and in
+> [SECURITY.md](SECURITY.md). It has not yet had an outside security review. Use it, test it,
+> and tell us what you find, but don't make it the only protection for data where a leak
+> would cause serious harm.
 
-See [SECURITY.md](SECURITY.md) for the security design and its limits.
+**On this page:** [What it does](#what-it-does) · [How your files are protected](#how-your-files-are-protected) ·
+[What movv doesn't protect against](#what-movv-doesnt-protect-against) · [Check it yourself](#check-it-yourself) ·
+[Install](#install) · [Using the app](#using-the-app) · [Command line](#command-line-tool) ·
+[Build from source](#build-from-source) · [Report a security problem](#report-a-security-problem)
 
 ---
 
-## Download
+## What it does
 
-Get the installer for macOS, Windows or Linux from the
-[Releases page](https://github.com/msyaifullah/movv/releases). See [INSTALL.md](INSTALL.md)
-for step-by-step install instructions, including how to open test builds before they're signed.
+- **Encrypted vault on each device.** Everything movv stores is encrypted with keys protected
+  by your password.
+- **Device to device.** Files go directly between devices, on the same Wi-Fi or across
+  countries. When a direct path isn't possible, an encrypted relay passes packets it can't read.
+- **You approve every device.** A new device is paired once, with a 6-digit code shown on the
+  other screen. Devices you haven't paired with are refused.
+- **Personal and shared directories.** Shared directories have one owner; members can view or
+  edit. Your **My vault** directory never leaves your computer.
+- **Signed files.** Every file version is signed by the device that wrote it, so nobody in
+  between can change it or pretend to be its author.
+- **12-word recovery phrase**, like a crypto wallet, in case you forget your password.
+- **Optional Touch ID unlock** on Macs (signed builds), with your password always working.
+- **Secrets editor.** Write `.env`, JSON, YAML and other text files inside the vault. `.env`
+  values stay hidden until you reveal them, and copied values clear from the clipboard after 30 seconds.
+- **Notifications and receipts.** See when your files are delivered, opened or saved.
+- **Audit history.** Every pairing, share and transfer is recorded in a signed, tamper-evident log.
 
-## Run the desktop app from source
+---
 
-### 1. Install the tools (once)
+## How your files are protected
 
-**macOS**
+In one paragraph: your password, slowed down with **Argon2id**, unlocks a random **vault key**.
+The vault key encrypts movv's records, which include a separate random key for **every file**.
+Files are encrypted with **XChaCha20-Poly1305**, in 1 MiB pieces, so any change, reordering or
+missing piece is caught. Devices prove who they are with **Ed25519** keys, pair with a short code
+through **SPAKE2**, and talk over **TLS 1.3** with a **post-quantum hybrid** key exchange
+(X25519 + ML-KEM-768). Nothing is ever stored or sent unencrypted.
 
-```sh
-xcode-select --install
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```mermaid
+flowchart LR
+    PW[Your password] -->|Argon2id 256 MiB| PK[Password key]
+    RP[12-word phrase] -->|Argon2id| RK[Phrase key]
+    TID[Touch ID, optional] --> KK[Keychain key]
+    PK -->|unwraps| DK[(Vault key)]
+    RK -->|unwraps| DK
+    KK -->|unwraps| DK
+    DK -->|encrypts| ST[state.enc: device key, trusted devices, one key per file]
+    DK -->|encrypts| AU[audit.log, signed + hash-chained]
+    ST --> FK[File key] -->|XChaCha20-Poly1305, 1 MiB chunks| BL[blobs/]
 ```
 
-Then install Node.js 18 or newer from https://nodejs.org.
+### The algorithms, and where to find them in the code
 
-**Windows**
+| What | Algorithm | Settings | Code |
+|---|---|---|---|
+| Your password → key | Argon2id | 256 MiB memory, 3 passes, random salt | [src/crypto.rs](src/crypto.rs) `derive_key` |
+| Encrypting everything on disk | XChaCha20-Poly1305 | 256-bit keys, 192-bit nonces | [src/crypto.rs](src/crypto.rs) `seal`, `ChunkWriter` |
+| Large files | STREAM chunking | 1 MiB chunks; bound to file id, size and format | [src/crypto.rs](src/crypto.rs) `blob_aad` |
+| File fingerprints, log chain | BLAKE3 | 256-bit | [src/vault.rs](src/vault.rs) |
+| Device identity and signatures | Ed25519 | one key pair per device | via iroh |
+| Pairing with a 6-digit code | SPAKE2 + HMAC-SHA256 confirmation | both device IDs bound in | [src/net.rs](src/net.rs) `PairHandler` |
+| Network | QUIC, TLS 1.3, X25519MLKEM768 | new keys per connection | via iroh / rustls |
+| Recovery phrase | BIP39 | 128 random bits, 12 words | [src/vault.rs](src/vault.rs) |
+| Touch ID | macOS keychain, biometry required | this Mac only, never synced | [src/touchid.rs](src/touchid.rs) |
 
-1. Install the [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-   (choose "Desktop development with C++").
-2. Install Rust from https://rustup.rs and Node.js from https://nodejs.org.
-3. WebView2 is already included in Windows 10 and 11.
+Libraries: RustCrypto (`argon2`, `chacha20poly1305`, `spake2`, `hmac`, `sha2`), `blake3`,
+`iroh` (with `rustls`, `ring` and `ml-kem`), `bip39`, `zeroize`. movv has no home-made
+cryptography: each primitive comes from these libraries, used through their standard interfaces.
 
-**Linux (Ubuntu / Debian)**
+### In plain words
+
+- **On your disk:** without your password, phrase or Touch ID, the vault folder is unreadable.
+  Each password guess costs about half a second of heavy computing.
+- **On the network:** connections are encrypted end to end, and each side proves its identity.
+  A relay or anyone in between sees only that two devices exchanged some data.
+- **Pairing:** the 6-digit code never crosses the network. An attacker gets at most 5 guesses
+  out of a million each time you open pairing, and only one pairing can run at a time.
+- **Shared directories:** only the owner changes who's in a directory. Members check every
+  file's signature and the sender's role before accepting it.
+- **Interrupted transfers:** they resume where they stopped, re-encrypted under a fresh key, and
+  nothing is shown until the whole file matches its signed fingerprint.
+- **Old vaults:** vaults made by earlier versions still open, and are upgraded to the stronger
+  password settings automatically, with a backup during the change.
+
+The full design, including what each attacker can and can't learn, is in [SECURITY.md](SECURITY.md).
+
+---
+
+## What movv doesn't protect against
+
+Being clear about limits matters as much as the features:
+
+- **A compromised or unlocked computer.** While movv is unlocked, keys are in memory. Malware
+  running as you can read your files. Lock movv when you step away (it also locks itself).
+- **Copies others already have.** Removing someone stops future updates and asks their device to
+  delete its copies. A modified app could keep them.
+- **Decrypted copies you save** outside the vault, and anything you copy to the clipboard.
+- **Weak passwords.** Use a long one; movv requires at least 12 characters.
+- **Metadata:** file sizes and counts on disk, and when and how much data your devices exchange.
+- **Pairing with an impostor.** Get the other person's device ID from them directly.
+
+The complete list is in [SECURITY.md → What is not protected](SECURITY.md#what-is-not-protected).
+
+---
+
+## Check it yourself
+
+You don't have to take any of this on trust.
+
+- **Read the code.** The core is small: [src/crypto.rs](src/crypto.rs) (all encryption),
+  [src/vault.rs](src/vault.rs) (storage, sharing, signatures, audit), [src/net.rs](src/net.rs)
+  (pairing and transfers), [src/touchid.rs](src/touchid.rs).
+- **Run the tests.** They include tampering with files, wrong keys, interrupted and changed
+  transfers, old-format files, pairing limits and the post-quantum handshake:
+
+  ```sh
+  cargo test -p movv
+  cargo clippy -p movv --all-targets -- -D warnings
+  cargo audit
+  tests/e2e.sh          # two devices on one machine: pairing, sharing, editing, refusals
+  ```
+
+  The same checks run on every push ([ci.yml](.github/workflows/ci.yml)), and releases are
+  only built after they pass.
+- **Check downloads.** Every release includes `SHA256SUMS` files; see [INSTALL.md](INSTALL.md).
+- **Build it yourself** from this source ([below](#build-from-source)) instead of downloading.
+
+---
+
+## Install
+
+Download the installer for your system from the
+[Releases page](https://github.com/msyaifullah/movv/releases). [INSTALL.md](INSTALL.md) has
+step-by-step instructions, including how to open test builds before they're signed, and how to
+check the download.
+
+Your vault is stored in `~/.movv` (macOS, Linux) or `%USERPROFILE%\.movv` (Windows).
+
+---
+
+## Using the app
+
+### First start
+
+Name this computer (for example "Ravi's MacBook") and choose a vault password of at least 12
+characters.
+
+![Save your recovery phrase](docs/screenshots/recovery-phrase.png)
+
+Next you get your **12-word recovery phrase**. **Download** it, **Copy** it, or write it down,
+and keep it somewhere safe. Anyone with these words can open your vault. You can also skip this
+and set it up later in **Settings**.
+
+**Forgot your password?** On the unlock screen choose **Forgot your password? Use your recovery
+phrase**, enter the 12 words and pick a new password. Everything is still there.
+
+### Pair with another device (once per device)
+
+![Trusted devices](docs/screenshots/devices.png)
+
+1. On **their** computer: **Trusted devices** → **Open pairing for 5 minutes**, and send you
+   their device ID (there's a copy button). Get it from them directly.
+2. On **your** computer: **Trusted devices** → paste their ID → **Send request**.
+3. A 6-digit code appears on their screen, next to your device ID. They read the code to you.
+4. Type it in and choose **Confirm and connect**.
+
+From then on, both computers trust each other and reconnect automatically.
+
+### Share files and folders
+
+The window has three parts: your directories on the left, the items in the middle, and details
+on the right.
+
+1. Click **+** next to **Shared** → name it (for example "Family"). It stays on this computer
+   until you share it.
+2. **Share directory** → choose a trusted device → **View only** or **Can edit**.
+3. **Add** → **Files…** or **A folder from this computer…**, or **New** → **Folder**.
+4. Files are encrypted, then delivered when the other computer is online with movv running.
+5. Click a file to see who added it, its signature check, which devices have it, and its activity.
+6. To delete a directory: **⋯ → Delete directory** (the owner deletes it for everyone) or
+   **Leave directory** (a member). **My vault** can't be deleted.
+
+You only need to pair with a directory's owner. If two members haven't paired with each other,
+the owner's movv passes files between them, and each file's signature shows it wasn't changed.
+
+**Sharing from My vault:** select a file and click **Share**, or open a folder and click **Share
+folder**. Send it to a new shared directory or one you have. movv makes a separate encrypted copy
+with a new key, without writing it unencrypted to disk. Tick **Remove it afterwards** to move it.
+
+Files you receive are kept for **7 days** and listed under **Received**. Choose **⋯ → Keep** to
+keep one, or **Save a copy** for a decrypted copy outside the vault.
+
+### Write and edit files (`.env`, config, notes, code)
+
+![A .env file as variables](docs/screenshots/secrets.png)
+
+1. **New** → **File** → choose a type (**Environment variables**, JSON, YAML, XML, Markdown,
+   TOML, INI, or plain text) → **Create and edit**.
+2. Save with **⌘S** (Mac) or **Ctrl+S** (Windows, Linux).
+
+- The text is decrypted only in the app's memory and encrypted again when you save.
+- `.env` files show their variables with values hidden until you reveal or copy one.
+- Every save is a new version sent to the directory's members. If someone else saved first,
+  movv tells you instead of overwriting their change.
+- Viewers can read files but not change them.
+
+### Notifications
+
+![Notifications](docs/screenshots/notifications.png)
+
+The bell shows unread notifications: a file you added was **delivered**, **opened**, or **saved
+as a decrypted copy**; someone added or changed a shared file; a received file is about to be
+removed; a device asked to connect. **Settings → Notifications** chooses what you're told about.
+It also controls desktop alerts (file names are hidden by default) and **receipts**, the
+signed notes your device sends when you open someone else's file. Turn receipts off and you
+neither send nor see them.
+
+### Activity
+
+![Activity](docs/screenshots/audit.png)
+
+Every pairing, share, file and refused connection is listed. The log is checked each time you
+open it; **Verified** means nothing was changed or removed.
+
+### Locking, Touch ID and background mode
+
+![Settings](docs/screenshots/settings.png)
+
+- The lock button locks the vault. It also locks itself after 15 minutes without activity
+  (change this in **Settings → Security**). While locked, nothing can be read or received.
+- **Unlock with Touch ID** (Mac, **Settings → Security**): turn on with your password. Your
+  password keeps working. If fingerprints change, turn it on again. It needs a signed copy of
+  movv (see [SIGNING.md](SIGNING.md)); test builds say it isn't available.
+- Closing the window keeps movv in the **menu bar** (Mac) or **system tray** (Windows, Linux) so
+  files keep arriving. **Start movv when I log in** starts it locked.
+
+---
+
+## Command-line tool
+
+The same features without a window, for servers and scripts.
 
 ```sh
-sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev build-essential
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+cargo build --release
+cp target/release/movv /usr/local/bin/
+
+movv init --name "Ravi's MacBook"     # create the vault; shows your 12-word recovery phrase
+movv recover                          # forgot the password: enter the 12 words, set a new one
+movv recovery-phrase                  # make a new phrase (the old one stops working)
+movv id                               # this device's ID
+movv serve --pairing                  # stay online and accept pairing for 5 minutes
+movv pair <device-id>                 # ask another device to pair
+movv mkdir Family                     # a directory, personal until you share it
+movv share Family "Priya's laptop" --role editor
+movv put Family ~/Pictures/trip.zip
+movv put Family ~/Pictures/Trip2026 --to Photos   # a whole folder
+movv copy "My vault" notes.md Family --move
+movv sync                             # deliver now
+movv ls Family
+movv get Family trip.zip ~/Desktop/trip.zip       # save a decrypted copy
+movv write Team .env < .env           # create or update a text file
+movv cat Team .env                    # print it without saving a copy
+movv keep Family trip.zip
+movv rmdir Family --yes               # delete (owner) or leave (member)
+movv audit
+movv notifications
+movv devices
+movv untrust "Priya's laptop"
 ```
 
-Then install Node.js 18 or newer.
+Only one program can open the vault at a time: close the desktop app before using the command
+line on the same computer.
 
-### 2. Open the app
+---
+
+## Build from source
+
+**1. Install the tools (once)**
+
+- **macOS:** `xcode-select --install`, then Rust from https://rustup.rs and Node.js 18+ from https://nodejs.org.
+- **Windows:** the [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
+  ("Desktop development with C++"), then Rust from https://rustup.rs and Node.js 18+.
+- **Linux (Ubuntu / Debian):**
+  ```sh
+  sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev build-essential
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+  ```
+  and Node.js 18+.
+
+**2. Run the app**
 
 ```sh
 git clone https://github.com/msyaifullah/movv.git
@@ -80,240 +310,57 @@ npm install
 npm run dev
 ```
 
-The first start compiles everything and takes a few minutes. After that, the movv window opens.
+The first start compiles everything and takes a few minutes.
 
-### 3. Make an installer (optional)
+**3. Make an installer (optional)**
 
 ```sh
 cd movv/desktop
-npm run build
+npm run build        # output in target/release/bundle/
 ```
 
-The installer is created in `target/release/bundle/`:
+Or on GitHub: **Actions** → **desktop** → **Run workflow** builds all platforms as a draft
+release. To sign the macOS and Windows installers, see [SIGNING.md](SIGNING.md).
 
-| System | What you get |
-|---|---|
-| macOS | `macos/movv.app` and `dmg/movv_0.1.0_*.dmg` |
-| Windows | `msi/movv_0.1.0_x64_en-US.msi` and `nsis/movv_0.1.0_x64-setup.exe` |
-| Linux | `deb/movv_0.1.0_amd64.deb`, `appimage/…` and `rpm/…` |
-
-Or build all three at once on GitHub: **Actions** tab → **desktop** → **Run workflow**.
-The installers appear as a draft release under **Releases**.
-
-Unsigned builds show a warning the first time you open them
-(macOS: right-click the app → Open; Windows: More info → Run anyway).
-To sign them for macOS and Windows, follow [SIGNING.md](SIGNING.md): add your certificates as
-GitHub secrets and the workflow signs (and, on Mac, notarizes) every build.
-
----
-
-## Using the app
-
-### First start
-
-Give the computer a name (for example "Ravi's MacBook") and choose a vault password
-of at least 12 characters.
-
-![Save your recovery phrase](docs/screenshots/recovery-phrase.png)
-
-Next you get your **12-word recovery phrase**. **Download** it as a text file, **Copy** it,
-or write it down, and keep it somewhere safe. Then tick **I saved my recovery phrase** and
-**Continue**. You can skip this and set it up later in **Settings** (Home shows a reminder).
-
-**Forgot your password?** On the unlock screen, choose **Forgot your password? Use your
-recovery phrase**, type or paste the 12 words, and pick a new password. Your files,
-trusted devices and shared directories are all still there.
-
-**Settings → Recovery phrase → Make a new phrase** replaces it (it asks for your password).
-The old phrase keeps working until you press Continue on the new one.
-
-### Pair with another device (once per device)
-
-![Trusted devices](docs/screenshots/devices.png)
-
-1. On **their** computer: **Trusted devices** → **Open pairing for 5 minutes**,
-   and send you their device ID (shown on the same screen, with a copy button).
-2. On **your** computer: **Trusted devices** → paste their ID → **Send request**.
-3. A 6-digit code appears on their screen. They read it to you.
-4. Type it on your computer and click **Confirm and connect**.
-
-Both computers now trust each other and reconnect automatically from then on.
-
-### Share files and folders
-
-The window has three parts: your vaults on the left (**All items**, **Received**, your
-personal directories and your shared ones), the items in the middle, and details on the right.
-
-1. Click **+** next to **Shared** in the sidebar → name it, for example "Family". It's personal
-   (on this computer only) until you share it.
-2. With the directory open: **Share directory** → choose a trusted device → **View only** or **Can edit**.
-3. **Add** → **Files…** or **A folder from this computer…** (keeps everything inside it), or
-   **New** → **Folder** to organise. Click a folder to open it; the path above the list takes you back up.
-4. Files are encrypted, then delivered to members as soon as their computer is online with movv running.
-5. To delete a directory, open it and choose **⋯ → Delete directory**. If it's shared and you
-   own it, every member's copy is removed when their device next connects. If you're a member,
-   it says **Leave directory**: your copies are removed and the owner is told. To delete a folder,
-   open it and choose **⋯ → Delete folder** (this computer only). My vault can't be deleted.
-6. Click a file to see its details: who added it, its signature check, which devices have it,
-   who it's shared with, and its recent activity.
-
-You only need to pair with the directory's owner. If two members haven't paired with each
-other, the owner's movv passes files between them. Each file carries its author's signature,
-so the other members can check it wasn't changed on the way. Big transfers that get cut off
-continue from where they stopped the next time the devices connect.
-
-#### Share something from My vault
-
-![Share a folder from My vault](docs/screenshots/share-from-vault.png)
-
-**My vault** always stays on this computer. To share something in it, select a file and click
-**Share**, or open a folder and click **Share folder**:
-
-- **A new shared directory**: name it and tick who gets it. movv creates the directory,
-  copies the file or folder into it and sends it to those devices.
-- **A directory I already have**: copy it into one of your directories. Its members get it.
-- Tick **Remove it afterwards** to move it instead of copying.
-
-movv makes a separate encrypted copy (new key) without ever writing it unencrypted to disk.
-Editing one copy doesn't change the other. The same button works in any directory, for
-example to save a shared file into My vault.
-
-Files you receive are marked **Temporary · 7 days left** and listed under **Received**. Select one
-and choose **⋯ → Keep** to hold on to it, or **Save a copy** for a decrypted copy outside the vault.
-
-### Notifications
-
-![Notifications](docs/screenshots/notifications.png)
-
-The bell at the top of the sidebar shows how many notifications you haven't read. You're told when:
-
-- a file you added is **delivered** to every device you share it with,
-- someone **opens** a file you added, or **saves a decrypted copy** of it,
-- someone adds a file or saves a new version in a shared directory,
-- a received file is about to be removed (two days before),
-- a device asks to connect, or a device you don't trust is refused.
-
-Click one to go to the file (or to Trusted devices for pairing). Desktop alerts appear even while
-movv runs in the menu bar or tray. **Settings → Notifications** chooses what you're told about,
-can hide file names in alerts (so they never show on a lock screen), and controls **receipts**:
-when you open or save someone's file, their movv is told. Receipts are signed, encrypted and go
-only to the person who added the file, through the same trusted connection as files. Turn them
-off and you won't send any, or see other people's.
-
-### Write and edit files (env variables, config, notes, code)
-
-1. In a directory: **New** → **File** → pick a type (**Environment variables**, JSON, YAML, XML,
-   Markdown, TOML, INI, or plain text / code) → **Create and edit**.
-2. Type in the editor and press **⌘S** (Mac) or **Ctrl+S** (Windows, Linux) to save.
-3. Select a text file to see a preview, and click **Edit** (or **Open** if you can only view).
-
-![A .env file as variables](docs/screenshots/secrets.png)
-
-- **`.env` files as secrets**: selecting one lists its variables with values hidden. Reveal one
-  with the eye, or copy it; copied values are cleared from the clipboard after 30 seconds.
-
-- **Encrypted all the way**: the text is decrypted only in the app's memory and encrypted again
-  when you save. It is never written to disk unencrypted.
-- **Hide values**: `.env` files open with values hidden (`API_KEY=••••••`), so nobody looking
-  at your screen sees them. Click **Show values** to edit.
-- **Checks as you type**: JSON and XML syntax errors, `.env` lines that aren't `KEY=value`,
-  keys defined twice, and tabs in YAML are flagged under the editor.
-- **Versions**: every save is a new version (`v2`, `v3` …) and is sent to the directory's
-  members. If someone else saved a newer version while you were editing, movv tells you and
-  won't overwrite their change. Open the latest version, then apply your edit again.
-- **View-only members** can read files but not change them.
-
-### Activity (audit history)
-
-![Activity](docs/screenshots/audit.png)
-
-Every pairing, share, file and refused connection is listed. The log is checked each
-time you open it; **Verified** means nothing was changed or deleted.
-
-### Lock, background mode and settings
-
-![Settings](docs/screenshots/settings.png)
-
-- The lock button at the bottom of the sidebar locks the vault. It also locks itself after a period without activity
-  (15 minutes by default; choose 5 minutes to 4 hours, or never, in **Settings**).
-  While locked, nothing can be read and movv can't receive files.
-- Closing the window keeps movv running in the **menu bar** (Mac) or **system tray**
-  (Windows, Linux). Its menu has **Open movv**, **Lock vault** and **Quit movv**.
-  Turn this off in Settings if you prefer closing to quit.
-- **Start movv when I log in** (Settings) starts it in the menu bar or tray. You still unlock it.
-
----
-
-## Command-line tool (optional)
-
-The same features without the window, for servers or scripts.
-
-```sh
-cargo build --release
-cp target/release/movv /usr/local/bin/
-
-movv init --name "Ravi's MacBook"     # create the vault; prints your 12-word recovery phrase
-movv recover                          # forgot the password: enter the 12 words, set a new one
-movv recovery-phrase                  # make a new phrase (the old one stops working)
-movv id                               # this device's ID
-movv serve --pairing                  # stay online, accept pairing for 5 minutes
-movv pair <device-id>                 # ask another device to pair
-movv mkdir Family                     # personal until you share it
-movv rmdir Family --yes               # delete (owner: for everyone) or leave a directory
-movv rmfolder Family Photos/Old       # delete a folder from this device
-movv copy "My vault" Trip Family      # copy a folder (or file) from My vault into Family
-movv copy "My vault" notes.md Family --move
-movv share Family "Priya's laptop" --role editor
-movv put Family ~/Pictures/trip.zip
-movv put Family ~/Pictures/Trip2026 --to Photos   # a whole folder, into Family/Photos
-movv mkfolder Family Docs/Tax
-movv ls Family Photos/Trip2026
-movv sync                             # deliver now
-movv ls Family
-movv get Family trip.zip ~/Desktop/trip.zip
-movv write Team .env < .env           # create or update a text file from a file or pipe
-movv cat Team .env                    # print it without saving a decrypted copy
-movv keep Family trip.zip
-movv audit
-movv notifications                    # files opened, saved, delivered, changed …
-movv devices
-movv untrust "Priya's laptop"
-```
-
-Only one program can have the vault open at a time: close the desktop app before using
-the command line on the same computer.
-
----
-
-## Project layout
+### Project layout
 
 ```
-src/                 core: crypto, vault, pairing, transfers, audit (Rust library)
+src/crypto.rs        all encryption: Argon2id, XChaCha20-Poly1305, chunked files
+src/vault.rs         the vault: storage, directories, roles, signatures, receipts, audit log
+src/net.rs           pairing (SPAKE2) and transfers over iroh
+src/touchid.rs       optional Touch ID unlock (macOS keychain)
 src/main.rs          the movv command-line tool
-desktop/ui/          the app's screens (HTML, CSS, JS)
-desktop/src-tauri/   the desktop app (Tauri 2): commands, tray, settings
-tests/               two- and three-device tests on one machine
-SECURITY.md          security design and known limits
-SIGNING.md           how to sign the macOS and Windows installers
+desktop/ui/          the app's screens (HTML, CSS, JavaScript)
+desktop/src-tauri/   the desktop app (Tauri 2)
+tests/               multi-device tests on one machine
+.cargo/audit.toml    reviewed dependency advisories, with reasons
+SECURITY.md          threat model, design, limits, reporting
+INSTALL.md           installing and verifying downloads
+SIGNING.md           signing installers (and enabling Touch ID)
+LICENSE-MIT, LICENSE-APACHE   the two licenses movv is available under
 ```
 
-## Tests
+---
 
-```sh
-cargo test --release -p movv   # crypto, vault, roles, expiry, audit tamper tests
-tests/e2e.sh                   # two-device pairing, transfer and .env editing on one machine
-tests/e2e-relay.sh             # three devices: owner relay, folders, interrupted transfer resuming
-```
+## Report a security problem
+
+Please don't open a public issue. Use **Security → Report a vulnerability** on this repository,
+as described in [SECURITY.md](SECURITY.md#reporting-a-vulnerability).
+
+## License
+
+movv is free and open source, available under either of these licenses, at your option:
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+Unless you say otherwise, any contribution you submit is offered under the same two licenses.
+The bundled IBM Plex fonts are under the [SIL Open Font License](desktop/ui/fonts/OFL.txt).
 
 ## Roadmap
 
-In 0.1: encrypted vault with a 12-word recovery phrase, 6-digit pairing, personal and shared
-directories with folders, sharing from My vault, owner relay with signed files, resumable
-transfers, in-app text editor, menu bar / tray mode, signed-installer support, audit history,
-three-pane design, `.env` secrets view with clipboard clearing, notifications with signed receipts.
-
-1. Keychain / Windows Credential Manager option for unlocking
-2. Move and rename files and folders, synced to members
-3. Show transfer progress in the app
-4. Automatic updates (signed)
-5. External security audit before wider use
+1. External security review
+2. Windows Hello unlock
+3. Move and rename files and folders, synced to members
+4. Transfer progress in the app
+5. Signed automatic updates

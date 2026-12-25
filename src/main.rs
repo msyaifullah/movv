@@ -198,6 +198,7 @@ fn human(n: u64) -> String {
 
 #[tokio::main]
 async fn main() {
+    movv::harden_process();
     if let Err(e) = run().await {
         eprintln!("error: {e:#}");
         std::process::exit(1);

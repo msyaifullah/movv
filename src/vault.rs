@@ -24,6 +24,7 @@ const HEADER_AAD: &[u8] = b"movv-header-v1";
 const STATE_AAD: &[u8] = b"movv-state-v1";
 const AUDIT_AAD: &[u8] = b"movv-audit-v1";
 const RECOVERY_AAD: &[u8] = b"movv-recovery-v1";
+const TOUCHID_AAD: &[u8] = b"movv-touchid-v1";
 /// Words in a recovery phrase (128 bits of randomness, BIP39 English word list).
 pub const RECOVERY_WORDS: usize = 12;
 pub const PERSONAL_DIR_NAME: &str = "My vault";
@@ -105,7 +106,10 @@ pub struct FileMeta {
     pub name: String,
     pub size: u64,
     pub blake3: String,
-    pub key: String, // hex; per-file key, never leaves the encrypted state
+    pub key: KeyHex, // per-file key, never leaves the encrypted state
+    /// How the stored blob is sealed (see `crypto::blob_aad`). Files from before format 2 have none.
+    #[serde(default = "fmt_v1")]
+    pub fmt: u8,
     pub added_by: String,
     pub added_at: u64,
     /// `Some(t)` = temporary copy, deleted after `t`. `None` = kept.
@@ -159,10 +163,55 @@ pub enum Begin {
     From(u64),
 }
 
+/// A secret key written as hex, as it's kept inside the encrypted state. It's wiped from memory
+/// when dropped (every clone too) and never printed by `{:?}`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(transparent)]
+pub struct KeyHex(String);
+
+impl KeyHex {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Decode into a fixed-size key that is also wiped when dropped.
+    pub fn bytes<const N: usize>(&self) -> Result<Zeroizing<[u8; N]>> {
+        let v = Zeroizing::new(hex::decode(&self.0).map_err(|_| anyhow!("corrupt key"))?);
+        let mut out = Zeroizing::new([0u8; N]);
+        ensure!(v.len() == N, "corrupt key");
+        out.copy_from_slice(&v);
+        Ok(out)
+    }
+}
+
+impl From<String> for KeyHex {
+    fn from(s: String) -> Self {
+        KeyHex(s)
+    }
+}
+
+impl Drop for KeyHex {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl std::fmt::Debug for KeyHex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyHex(<redacted>)")
+    }
+}
+
+fn fmt_v1() -> u8 {
+    crypto::BLOB_V1
+}
+
 /// An unfinished incoming transfer, kept so it can resume.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Partial {
-    key: String,
+    key: KeyHex,
+    #[serde(default = "fmt_v1")]
+    fmt: u8,
     version: u64,
     blake3: String,
     size: u64,
@@ -175,6 +224,7 @@ pub struct Receiving {
     inc: Incoming,
     offset: u64,
     key: Key,
+    fmt: u8,
     path: PathBuf,
     hash: Option<String>,
 }
@@ -186,7 +236,7 @@ impl Receiving {
 
     pub fn run<R: Read>(&mut self, mut reader: R) -> Result<()> {
         let inc = &self.inc;
-        let aad = inc.file.as_bytes();
+        let aad = &crypto::blob_aad(self.fmt, &inc.file, inc.size)?;
         let done = self.offset / crypto::CHUNK as u64;
         let mut hasher = blake3::Hasher::new();
         let res = (|| -> Result<()> {
@@ -306,7 +356,7 @@ pub struct NoticePrefs {
 
 impl Default for NoticePrefs {
     fn default() -> Self {
-        NoticePrefs { delivered: true, opened: true, saved: true, changed: true, expiring: true, desktop: true, hide_names: false, send_receipts: true }
+        NoticePrefs { delivered: true, opened: true, saved: true, changed: true, expiring: true, desktop: true, hide_names: true, send_receipts: true }
     }
 }
 
@@ -347,7 +397,7 @@ pub struct AuditHead {
 
 #[derive(Serialize, Deserialize)]
 pub struct State {
-    identity: String, // hex secret key
+    identity: KeyHex, // device secret key
     pub device_name: String,
     pub devices: BTreeMap<String, Device>,
     pub dirs: BTreeMap<String, Dir>,
@@ -372,19 +422,7 @@ pub struct State {
     pub left_dirs: BTreeMap<String, u64>,
 }
 
-impl Drop for State {
-    fn drop(&mut self) {
-        self.identity.zeroize();
-        for f in self.files.values_mut() {
-            f.key.zeroize();
-        }
-        for p in self.partials.values_mut() {
-            p.key.zeroize();
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct Header {
     version: u32,
     kdf: KdfParams,
@@ -392,6 +430,18 @@ struct Header {
     /// The same data key, wrapped a second time by a key derived from the recovery phrase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery: Option<RecoveryWrap>,
+    /// The data key wrapped a third time, by a random key kept in the macOS keychain behind
+    /// Touch ID. Present only while Touch ID unlock is turned on for this vault on this Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    touchid: Option<TouchIdWrap>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct TouchIdWrap {
+    /// Keychain account name of the item (random, so several vaults never collide).
+    account: String,
+    wrapped_key: String, // hex
+    created: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -509,6 +559,18 @@ fn private_file(p: &Path) -> Result<File> {
     Ok(o.open(p)?)
 }
 
+/// Create a file that must not exist yet, readable only by this user.
+fn new_private_file(p: &Path) -> Result<File> {
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    Ok(o.open(p)?)
+}
+
 /// Write via temp file + fsync + rename so a crash never leaves a half-written file.
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
@@ -586,7 +648,7 @@ impl Vault {
         let pw_key = crypto::derive_key(password.as_bytes(), &kdf)?;
         let data_key = crypto::random_key();
         let wrapped = crypto::seal(&pw_key, HEADER_AAD, data_key.as_ref())?;
-        let header = Header { version: 1, kdf, wrapped_key: hex::encode(wrapped), recovery: None };
+        let header = Header { version: 1, kdf, wrapped_key: hex::encode(wrapped), recovery: None, touchid: None };
 
         let secret = SecretKey::generate();
         let me = secret.public().to_string();
@@ -599,7 +661,7 @@ impl Vault {
             Dir { name: PERSONAL_DIR_NAME.into(), kind: DirKind::Personal, owner: me, members, created: now(), folders: BTreeSet::new(), member_names: BTreeMap::new() },
         );
         let state = State {
-            identity: hex::encode(secret.to_bytes()),
+            identity: hex::encode(secret.to_bytes()).into(),
             device_name: valid_name(device_name)?,
             devices: BTreeMap::new(),
             dirs,
@@ -627,7 +689,44 @@ impl Vault {
         let pw_key = crypto::derive_key(password.as_bytes(), &header.kdf)?;
         let wrapped = hex::decode(&header.wrapped_key)?;
         let dk = crypto::open(&pw_key, HEADER_AAD, &wrapped).map_err(|_| anyhow!("wrong password"))?;
-        Self::open_with_key(home, &dk, lock)
+        let mut v = Self::open_with_key(home, &dk, lock)?;
+        if header.kdf.needs_upgrade() {
+            // Not fatal: the vault opened, and the old settings keep working until this succeeds.
+            if let Err(e) = v.upgrade_password_kdf(password, &header) {
+                v.audit("kdf_upgrade_failed", format!("{e:#}"))?;
+            }
+        }
+        Ok(v)
+    }
+
+    /// Re-wrap the data key under the current, stronger Argon2id settings. vault.json is copied
+    /// to vault.json.bak first and the new header is checked to open before the copy is removed
+    /// (the copy holds the old, weaker wrap, so it isn't kept once it's no longer needed).
+    fn upgrade_password_kdf(&mut self, password: &str, old: &Header) -> Result<()> {
+        let path = self.home.join("vault.json");
+        let backup = self.home.join("vault.json.bak");
+        fs::copy(&path, &backup).context("backing up vault.json")?;
+        let res = (|| -> Result<()> {
+            let kdf = KdfParams::new_default();
+            let pw_key = crypto::derive_key(password.as_bytes(), &kdf)?;
+            let mut header = old.clone();
+            header.wrapped_key = hex::encode(crypto::seal(&pw_key, HEADER_AAD, self.key.as_ref())?);
+            header.kdf = kdf;
+            write_header(&self.home, &header)?;
+            let check = read_header(&self.home)?;
+            let k = crypto::derive_key(password.as_bytes(), &check.kdf)?;
+            let dk = crypto::open(&k, HEADER_AAD, &hex::decode(&check.wrapped_key)?)?;
+            ensure!(crypto::ct_eq(&dk, self.key.as_ref()), "upgraded header does not open");
+            Ok(())
+        })();
+        if let Err(e) = res {
+            fs::copy(&backup, &path).context("restoring vault.json from backup")?;
+            let _ = fs::remove_file(&backup);
+            return Err(e);
+        }
+        let _ = fs::remove_file(&backup);
+        let new = read_header(&self.home)?.kdf;
+        self.audit("kdf_upgraded", format!("Argon2id {} MiB, t={} (was {} MiB, t={})", new.m_kib / 1024, new.t, old.kdf.m_kib / 1024, old.kdf.t))
     }
 
     fn open_with_key(home: &Path, dk: &[u8], lock: File) -> Result<Vault> {
@@ -688,6 +787,62 @@ impl Vault {
         )
     }
 
+    // ---------- Touch ID (macOS) ----------
+
+    /// Whether Touch ID unlock is turned on for the vault at `home` (readable while locked).
+    pub fn has_touch_id(home: &Path) -> bool {
+        (crate::touchid::supported() || cfg!(test)) && read_header(home).is_ok_and(|h| h.touchid.is_some())
+    }
+
+    pub fn touch_id_enabled(&self) -> bool {
+        read_header(&self.home).is_ok_and(|h| h.touchid.is_some())
+    }
+
+    /// Turn on Touch ID unlock. Asks for the password again so an unattended, unlocked
+    /// session can't quietly add a second way in.
+    pub fn enable_touch_id(&mut self, password: &str) -> Result<()> {
+        self.check_password(password)?;
+        let mut header = read_header(&self.home)?;
+        if let Some(old) = &header.touchid {
+            let _ = crate::touchid::remove(&old.account);
+        }
+        let account = hex::encode(crypto::random_bytes::<16>());
+        let k = crypto::random_key();
+        crate::touchid::store(&account, k.as_ref())?;
+        let wrapped = crypto::seal(&k, TOUCHID_AAD, self.key.as_ref())?;
+        header.touchid = Some(TouchIdWrap { account: account.clone(), wrapped_key: hex::encode(wrapped), created: now() });
+        if let Err(e) = write_header(&self.home, &header) {
+            let _ = crate::touchid::remove(&account);
+            return Err(e);
+        }
+        self.audit("touchid_enabled", "Touch ID unlock turned on for this Mac".into())
+    }
+
+    /// Turn off Touch ID unlock: removes the keychain item and the wrapped key.
+    pub fn disable_touch_id(&mut self) -> Result<()> {
+        let mut header = read_header(&self.home)?;
+        let Some(t) = header.touchid.take() else { return Ok(()) };
+        write_header(&self.home, &header)?;
+        let _ = crate::touchid::remove(&t.account);
+        self.audit("touchid_disabled", "Touch ID unlock turned off".into())
+    }
+
+    /// Unlock with Touch ID. macOS shows the Touch ID prompt while this runs.
+    pub fn unlock_touch_id(home: &Path) -> Result<Vault> {
+        ensure!(Self::exists(home), "no vault at {}", home.display());
+        let header = read_header(home)?;
+        let t = header.touchid.clone().ok_or_else(|| anyhow!("Touch ID unlock is not turned on; use your password"))?;
+        let lock = take_lock(home)?;
+        let k = crate::touchid::load(&t.account)?;
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        key.copy_from_slice(&k);
+        let dk = crypto::open(&key, TOUCHID_AAD, &hex::decode(&t.wrapped_key)?)
+            .map_err(|_| anyhow!("the Touch ID key doesn't match this vault; use your password"))?;
+        let mut v = Self::open_with_key(home, &dk, lock)?;
+        v.audit("vault_unlocked_touchid", "unlocked with Touch ID".into())?;
+        Ok(v)
+    }
+
     /// Check the password without reopening the vault (for confirming sensitive actions).
     pub fn check_password(&self, password: &str) -> Result<()> {
         let header = read_header(&self.home)?;
@@ -709,14 +864,24 @@ impl Vault {
             .map_err(|_| anyhow!("that recovery phrase doesn't belong to this vault"))?;
         let mut v = Self::open_with_key(home, &dk, lock)?;
         v.change_password(new_password)?;
+        // Recovery is for a forgotten or exposed password: start Touch ID over too.
+        if v.touch_id_enabled() {
+            v.disable_touch_id()?;
+        }
+        if rec.kdf.needs_upgrade() {
+            // The phrase is only known now, so this is when its wrap moves to current settings.
+            let kdf = KdfParams::new_default();
+            let rk = crypto::derive_key(phrase.as_bytes(), &kdf)?;
+            let mut h = read_header(home)?;
+            h.recovery = Some(RecoveryWrap { kdf, wrapped_key: hex::encode(crypto::seal(&rk, RECOVERY_AAD, v.key.as_ref())?), created: rec.created });
+            write_header(home, &h)?;
+        }
         v.audit("vault_recovered", "password reset with the recovery phrase".into())?;
         Ok(v)
     }
 
     pub fn secret_key(&self) -> Result<SecretKey> {
-        let mut b = hex::decode(&self.state.identity)?;
-        let arr: [u8; 32] = b.as_slice().try_into().map_err(|_| anyhow!("corrupt identity"))?;
-        b.zeroize();
+        let arr = self.state.identity.bytes::<32>().context("corrupt identity")?;
         Ok(SecretKey::from_bytes(&arr))
     }
 
@@ -1102,7 +1267,8 @@ impl Vault {
             name: name.to_string(),
             size,
             blake3: blake3_hex,
-            key,
+            key: key.into(),
+            fmt: crypto::BLOB_V2,
             added_by: me.clone(),
             added_at: now(),
             expires_at: None,
@@ -1126,12 +1292,37 @@ impl Vault {
         ensure!(self.find_file(dir, &folder, &name).is_err(), "a file named '{name}' already exists there");
         let id = hex::encode(crypto::random_bytes::<16>());
         let key = crypto::random_key();
-        let mut hasher = blake3::Hasher::new();
-        let src = File::open(path).with_context(|| format!("can't open {}", path.display()))?;
-        let reader = HashingReader { inner: src, hasher: &mut hasher, n: 0, limit: self.state.settings.max_file_bytes };
-        let out = BufWriter::new(private_file(&self.blob_path(&id))?);
-        let size = crypto::encrypt_stream(&key, id.as_bytes(), reader, out)?;
-        let meta = self.new_meta(dir, &folder, &name, size, hasher.finalize().to_hex().to_string(), hex::encode(key.as_ref()));
+        let mut src = File::open(path).with_context(|| format!("can't open {}", path.display()))?;
+        let size = src.metadata()?.len();
+        ensure!(size <= self.state.settings.max_file_bytes, "file is larger than the allowed limit");
+        let tmp = self.blob_path(&format!("{id}.part"));
+        let res = (|| -> Result<String> {
+            let aad = crypto::blob_aad(crypto::BLOB_V2, &id, size)?;
+            let mut cw = crypto::ChunkWriter::create(&key, &aad, size, BufWriter::new(private_file(&tmp)?))?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = Zeroizing::new(vec![0u8; 256 * 1024]);
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                // Fails if the file grows while it's being read.
+                cw.write(&buf[..n]).context("the file changed while it was being added")?;
+            }
+            // Fails if it shrank.
+            cw.finish().context("the file changed while it was being added")?.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
+            Ok(hasher.finalize().to_hex().to_string())
+        })();
+        let hash = match res {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        fs::rename(&tmp, self.blob_path(&id))?;
+        let meta = self.new_meta(dir, &folder, &name, size, hash, hex::encode(key.as_ref()));
         self.state.files.insert(id.clone(), meta);
         self.stamp_mine(&id)?;
         let dname = self.state.dirs[dir].name.clone();
@@ -1201,7 +1392,8 @@ impl Vault {
     fn write_blob(&self, id: &str, data: &[u8]) -> Result<(String, String, u64)> {
         let key = crypto::random_key();
         let tmp = self.blob_path(&format!("{id}.part"));
-        let res = crypto::encrypt_stream(&key, id.as_bytes(), data, BufWriter::new(private_file(&tmp)?));
+        let aad = crypto::blob_aad(crypto::BLOB_V2, id, data.len() as u64)?;
+        let res = crypto::encrypt_stream(&key, &aad, data, BufWriter::new(private_file(&tmp)?));
         if let Err(e) = res {
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -1225,7 +1417,8 @@ impl Vault {
         let key = crypto::random_key();
         let tmp = self.blob_path(&format!("{new}.part"));
         let res = (|| -> Result<String> {
-            let mut cw = crypto::ChunkWriter::create(&key, new.as_bytes(), f.size, BufWriter::new(private_file(&tmp)?))?;
+            let aad = crypto::blob_aad(crypto::BLOB_V2, &new, f.size)?;
+            let mut cw = crypto::ChunkWriter::create(&key, &aad, f.size, BufWriter::new(private_file(&tmp)?))?;
             let mut sink = Reencrypt { out: &mut cw, hasher: blake3::Hasher::new() };
             let n = self.read_file(id, &mut sink)?;
             ensure!(n == f.size, "stored file has the wrong size");
@@ -1372,7 +1565,8 @@ impl Vault {
         let me = self.me();
         let version = f.version + 1;
         let m = self.state.files.get_mut(id).unwrap();
-        m.key = key;
+        m.key = key.into();
+        m.fmt = crypto::BLOB_V2;
         m.blake3 = hash;
         m.size = size;
         m.version = version;
@@ -1437,21 +1631,50 @@ impl Vault {
                 return Ok(Begin::Skip);
             }
         }
-        // Resume a matching unfinished transfer.
-        if let Some(p) = self.state.partials.get(&inc.file)
+        // Resume a matching unfinished transfer. The chunks already received are checked and
+        // re-encrypted under a new key first, so this attempt never reuses a nonce of the last one.
+        if let Some(p) = self.state.partials.get(&inc.file).cloned()
             && p.version == inc.version && p.blake3 == inc.blake3 && p.size == inc.size
                 && let Ok(md) = fs::metadata(self.recv_path(&inc.file)) {
                     let done = (md.len().saturating_sub(crypto::PREFIX as u64) / crypto::SEALED_CHUNK).min(crypto::chunk_count(inc.size) - 1);
-                    return Ok(Begin::From(done * crypto::CHUNK as u64));
+                    if done > 0 && self.rekey_partial(inc, &p, done).is_ok() {
+                        return Ok(Begin::From(done * crypto::CHUNK as u64));
+                    }
                 }
         let _ = fs::remove_file(self.recv_path(&inc.file));
         let key = crypto::random_key();
         self.state.partials.insert(
             inc.file.clone(),
-            Partial { key: hex::encode(key.as_ref()), version: inc.version, blake3: inc.blake3.clone(), size: inc.size, started: now() },
+            Partial { key: hex::encode(key.as_ref()).into(), fmt: crypto::BLOB_V2, version: inc.version, blake3: inc.blake3.clone(), size: inc.size, started: now() },
         );
         self.save()?;
         Ok(Begin::From(0))
+    }
+
+    /// Move the verified first `done` chunks of an unfinished transfer to a new key and prefix.
+    /// A crash at any point leaves a key and file that don't match, which the next attempt
+    /// detects and answers by starting over, never by reusing a nonce.
+    fn rekey_partial(&mut self, inc: &Incoming, p: &Partial, done: u64) -> Result<()> {
+        let recv = self.recv_path(&inc.file);
+        let tmp = recv.with_extension("rekey");
+        let old = p.key.bytes::<KEY_LEN>()?;
+        let new = crypto::random_key();
+        let res = (|| -> Result<()> {
+            let r = BufReader::new(File::open(&recv)?);
+            let aad = crypto::blob_aad(p.fmt, &inc.file, inc.size)?;
+            let w = crypto::rekey_chunks(&old, &new, &aad, r, done, inc.size, BufWriter::new(private_file(&tmp)?))?;
+            w.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
+            fs::rename(&tmp, &recv)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+            return res;
+        }
+        if let Some(e) = self.state.partials.get_mut(&inc.file) {
+            e.key = hex::encode(new.as_ref()).into();
+        }
+        self.save()
     }
 
     /// Second step, part 1: everything needed to write the incoming data, without holding the vault.
@@ -1459,10 +1682,8 @@ impl Vault {
         let p = self.state.partials.get(&inc.file).cloned().ok_or_else(|| anyhow!("transfer was not started"))?;
         ensure!(p.version == inc.version && p.blake3 == inc.blake3 && p.size == inc.size, "transfer details changed");
         ensure!(offset.is_multiple_of(crypto::CHUNK as u64) && offset <= inc.size, "invalid resume point");
-        let kb = Zeroizing::new(hex::decode(&p.key)?);
-        let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        key.copy_from_slice(&kb);
-        Ok(Receiving { inc: inc.clone(), offset, key, path: self.recv_path(&inc.file), hash: None })
+        let key = p.key.bytes::<KEY_LEN>()?;
+        Ok(Receiving { inc: inc.clone(), offset, key, fmt: p.fmt, path: self.recv_path(&inc.file), hash: None })
     }
 
     /// Second step, part 3: check the hash and put the file in place.
@@ -1479,7 +1700,7 @@ impl Vault {
         ensure!(self.state.dirs.contains_key(&inc.dir), "directory no longer exists");
         fs::rename(&r.path, self.blob_path(&inc.file))?;
         self.state.partials.remove(&inc.file);
-        let key_hex = hex::encode(r.key.as_ref());
+        let key_hex: KeyHex = hex::encode(r.key.as_ref()).into();
         let shown = join_folder(&inc.folder, &inc.name);
         let dname = self.state.dirs[&inc.dir].name.clone();
         let via = if sender != inc.author { format!(" (relayed by {})", self.device_label(sender)) } else { String::new() };
@@ -1492,6 +1713,7 @@ impl Vault {
             m.size = inc.size;
             m.blake3 = inc.blake3.clone();
             m.key = key_hex;
+            m.fmt = r.fmt;
             m.version = inc.version;
             m.edited_by = Some(inc.author.clone());
             m.edited_at = Some(now());
@@ -1512,6 +1734,7 @@ impl Vault {
                     size: inc.size,
                     blake3: inc.blake3.clone(),
                     key: key_hex,
+                    fmt: r.fmt,
                     added_by: inc.author.clone(),
                     added_at: now(),
                     expires_at: Some(now() + days * 86_400),
@@ -1560,28 +1783,34 @@ impl Vault {
     /// Decrypt a stored file into a writer (used for export and for sending).
     pub fn read_file<W: Write>(&self, id: &str, w: W) -> Result<u64> {
         let f = self.state.files.get(id).ok_or_else(|| anyhow!("unknown file"))?;
-        let kb = Zeroizing::new(hex::decode(&f.key)?);
-        let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        key.copy_from_slice(&kb);
+        let key = f.key.bytes::<KEY_LEN>()?;
         let src = BufReader::new(File::open(self.blob_path(id))?);
-        crypto::decrypt_stream(&key, id.as_bytes(), src, w)
+        let n = crypto::decrypt_stream(&key, &crypto::blob_aad(f.fmt, id, f.size)?, src, w)?;
+        ensure!(n == f.size, "stored file has the wrong size");
+        Ok(n)
     }
 
     /// Decrypt from byte `offset` (a multiple of the chunk size) to the end, for resumed sends.
     pub fn read_file_from<W: Write>(&self, id: &str, offset: u64, w: W) -> Result<u64> {
         let f = self.state.files.get(id).ok_or_else(|| anyhow!("unknown file"))?;
         ensure!(offset.is_multiple_of(crypto::CHUNK as u64) && offset <= f.size, "invalid resume point");
-        let kb = Zeroizing::new(hex::decode(&f.key)?);
-        let mut key = Zeroizing::new([0u8; KEY_LEN]);
-        key.copy_from_slice(&kb);
+        let key = f.key.bytes::<KEY_LEN>()?;
         let src = BufReader::new(File::open(self.blob_path(id))?);
-        crypto::decrypt_from(&key, id.as_bytes(), src, offset / crypto::CHUNK as u64, w)
+        crypto::decrypt_from(&key, &crypto::blob_aad(f.fmt, id, f.size)?, src, offset / crypto::CHUNK as u64, w)
     }
 
     pub fn export_file(&mut self, id: &str, out: &Path, force: bool) -> Result<()> {
         ensure!(force || !out.exists(), "{} exists (use --force to overwrite)", out.display());
-        let tmp = out.with_extension("movv-tmp");
-        let res = self.read_file(id, BufWriter::new(private_file(&tmp)?));
+        // A new, unpredictable name next to the target: never overwrites anything else there.
+        let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let base = out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let tmp = parent.join(format!(".{base}.{}.movv-tmp", hex::encode(crypto::random_bytes::<6>())));
+        let res = new_private_file(&tmp).and_then(|f| {
+            let mut w = BufWriter::new(f);
+            self.read_file(id, &mut w)?;
+            w.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
+            Ok(())
+        });
         if let Err(e) = res {
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -1666,7 +1895,7 @@ impl Vault {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
                 let orphan_recv = n.strip_suffix(".recv").is_some_and(|id| !self.state.partials.contains_key(id));
-                if n.ends_with(".part") || orphan_recv {
+                if n.ends_with(".part") || n.ends_with(".rekey") || orphan_recv {
                     let _ = fs::remove_file(e.path());
                 }
             }
@@ -1901,26 +2130,6 @@ impl Vault {
     }
 }
 
-/// Hashes everything read through it and refuses to read past `limit` bytes.
-struct HashingReader<'a, R> {
-    inner: R,
-    hasher: &'a mut blake3::Hasher,
-    n: u64,
-    limit: u64,
-}
-
-impl<R: Read> Read for HashingReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let k = self.inner.read(buf)?;
-        self.n += k as u64;
-        if self.n > self.limit {
-            return Err(std::io::Error::other("file is larger than allowed"));
-        }
-        self.hasher.update(&buf[..k]);
-        Ok(k)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1959,6 +2168,231 @@ mod tests {
         }
         v.apply_invite(&o, &dir, "Team", &o, m).unwrap();
         (v, dir)
+    }
+
+    #[test]
+    fn old_kdf_settings_still_open_and_are_upgraded() {
+        let d = tempfile::tempdir().unwrap();
+        let v = Vault::init(d.path(), PW, "Me").unwrap();
+        let phrase = {
+            let mut v = v;
+            let p = v.new_recovery_phrase().unwrap();
+            let m = v.state.main_dir.clone();
+            v.create_text_file(&m, "", "a.txt", "hello").unwrap();
+            p
+        };
+        // Rewrite vault.json with weaker settings than the current default, as an older movv
+        // did (64 MiB then; the lowest accepted values here, since tests use a smaller default).
+        let mut h = read_header(d.path()).unwrap();
+        let dk = {
+            let k = crypto::derive_key(PW.as_bytes(), &h.kdf).unwrap();
+            crypto::open(&k, HEADER_AAD, &hex::decode(&h.wrapped_key).unwrap()).unwrap()
+        };
+        let old = KdfParams { salt: hex::encode(crypto::random_bytes::<16>()), m_kib: 19 * 1024, t: 2, p: 1 };
+        assert!(old.needs_upgrade());
+        let k = crypto::derive_key(PW.as_bytes(), &old).unwrap();
+        h.wrapped_key = hex::encode(crypto::seal(&k, HEADER_AAD, &dk).unwrap());
+        h.kdf = old.clone();
+        let rk = crypto::derive_key(phrase.as_bytes(), &old).unwrap();
+        h.recovery.as_mut().unwrap().wrapped_key = hex::encode(crypto::seal(&rk, RECOVERY_AAD, &dk).unwrap());
+        h.recovery.as_mut().unwrap().kdf = old.clone();
+        write_header(d.path(), &h).unwrap();
+        // It still opens, and the password wrap is upgraded; no backup with the old wrap is left.
+        let v = Vault::unlock(d.path(), PW).unwrap();
+        let h2 = read_header(d.path()).unwrap();
+        assert!(!h2.kdf.needs_upgrade());
+        assert!(!d.path().join("vault.json.bak").exists());
+        assert!(v.audit_entries().unwrap().iter().any(|e| e.event == "kdf_upgraded"));
+        drop(v);
+        assert!(Vault::unlock(d.path(), "wrong password here").is_err());
+        drop(Vault::unlock(d.path(), PW).unwrap());
+        // The old-settings recovery wrap still works and is upgraded when used.
+        assert!(h2.recovery.as_ref().unwrap().kdf.needs_upgrade());
+        let v = Vault::recover(d.path(), &phrase, "another good password").unwrap();
+        let mut out = Vec::new();
+        let id = v.state.files.keys().next().unwrap().clone();
+        v.read_file(&id, &mut out).unwrap();
+        assert_eq!(out, b"hello");
+        assert!(!read_header(d.path()).unwrap().recovery.unwrap().kdf.needs_upgrade());
+    }
+
+    /// A vault with one stored file of a few chunks; returns (vault, id, plaintext).
+    fn vault_with_blob(path: &Path) -> (Vault, String, Vec<u8>) {
+        let mut v = Vault::init(path, PW, "Me").unwrap();
+        let data: Vec<u8> = (0..(3 * crypto::CHUNK + 321)).map(|i| (i * 13 % 251) as u8).collect();
+        let src = path.join("in.bin");
+        fs::write(&src, &data).unwrap();
+        let m = v.state.main_dir.clone();
+        let id = v.add_file(&m, "", &src).unwrap();
+        fs::remove_file(&src).unwrap();
+        (v, id, data)
+    }
+
+    fn read_err(v: &Vault, id: &str) -> bool {
+        v.read_file(id, std::io::sink()).is_err()
+    }
+
+    #[test]
+    fn stored_files_detect_wrong_key_and_changed_reordered_missing_chunks() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut v, id, data) = vault_with_blob(d.path());
+        assert_eq!(v.state.files[&id].fmt, crypto::BLOB_V2);
+        let mut out = Vec::new();
+        v.read_file(&id, &mut out).unwrap();
+        assert_eq!(out, data);
+        let blob = v.blob_path(&id);
+        let good = fs::read(&blob).unwrap();
+        let c = crypto::SEALED_CHUNK as usize;
+        let at = |i: usize| crypto::PREFIX + i * c;
+        // Changed byte in a chunk.
+        let mut b = good.clone();
+        b[at(1) + 7] ^= 1;
+        fs::write(&blob, &b).unwrap();
+        assert!(read_err(&v, &id));
+        // Two chunks swapped.
+        let mut b = good.clone();
+        let (c0, c1) = (good[at(0)..at(1)].to_vec(), good[at(1)..at(2)].to_vec());
+        b[at(0)..at(1)].copy_from_slice(&c1);
+        b[at(1)..at(2)].copy_from_slice(&c0);
+        fs::write(&blob, &b).unwrap();
+        assert!(read_err(&v, &id));
+        // A middle chunk removed.
+        let mut b = good[..at(1)].to_vec();
+        b.extend_from_slice(&good[at(2)..]);
+        fs::write(&blob, &b).unwrap();
+        assert!(read_err(&v, &id));
+        // Last chunk cut off (ends on a chunk boundary).
+        fs::write(&blob, &good[..at(3)]).unwrap();
+        assert!(read_err(&v, &id));
+        // Chunk taken from a different file with the same key is refused (AAD binds the id).
+        fs::write(&blob, &good).unwrap();
+        let other = "ab".repeat(16);
+        fs::copy(&blob, v.blob_path(&other)).unwrap();
+        let mut meta = v.state.files[&id].clone();
+        meta.name = "other".into();
+        v.state.files.insert(other.clone(), meta);
+        assert!(read_err(&v, &other));
+        // Size or format recorded differently than sealed: refused.
+        v.state.files.get_mut(&id).unwrap().size += 1;
+        assert!(read_err(&v, &id));
+        v.state.files.get_mut(&id).unwrap().size -= 1;
+        v.state.files.get_mut(&id).unwrap().fmt = crypto::BLOB_V1;
+        assert!(read_err(&v, &id), "a v2 file can't be read as v1");
+        v.state.files.get_mut(&id).unwrap().fmt = 9;
+        assert!(read_err(&v, &id), "unknown formats are refused");
+        v.state.files.get_mut(&id).unwrap().fmt = crypto::BLOB_V2;
+        // Wrong key.
+        v.state.files.get_mut(&id).unwrap().key = hex::encode([7u8; KEY_LEN]).into();
+        assert!(read_err(&v, &id));
+    }
+
+    #[test]
+    fn old_format_files_still_open() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut v, id, data) = vault_with_blob(d.path());
+        // Re-seal the blob the way movv did before format 2 (AAD = file id only).
+        let key = crypto::random_key();
+        let mut blob = Vec::new();
+        crypto::encrypt_stream(&key, id.as_bytes(), &data[..], &mut blob).unwrap();
+        fs::write(v.blob_path(&id), &blob).unwrap();
+        // A file record saved by the older version has no "fmt" field.
+        let mut j = serde_json::to_value(&v.state.files[&id]).unwrap();
+        j.as_object_mut().unwrap().remove("fmt");
+        j["key"] = serde_json::Value::String(hex::encode(key.as_ref()));
+        let old: FileMeta = serde_json::from_value(j).unwrap();
+        assert_eq!(old.fmt, crypto::BLOB_V1);
+        v.state.files.insert(id.clone(), old);
+        v.save().unwrap();
+        drop(v);
+        let v = Vault::unlock(d.path(), PW).unwrap();
+        let mut out = Vec::new();
+        v.read_file(&id, &mut out).unwrap();
+        assert_eq!(out, data);
+        let mut tail = Vec::new();
+        v.read_file_from(&id, crypto::CHUNK as u64, &mut tail).unwrap();
+        assert_eq!(tail, &data[crypto::CHUNK..]);
+        // Old partial transfers (no "fmt") resume with the old AAD.
+        let p: Partial = serde_json::from_str(r#"{"key":"00","version":1,"blake3":"x","size":1,"started":0}"#).unwrap();
+        assert_eq!(p.fmt, crypto::BLOB_V1);
+    }
+
+    #[test]
+    fn file_changed_while_adding_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::init(d.path(), PW, "Me").unwrap();
+        // add_file seals exactly the size it saw when it opened the file; if the file grows or
+        // shrinks while it's read, ChunkWriter's size checks fail the add.
+        let key = crypto::random_key();
+        let aad = crypto::blob_aad(crypto::BLOB_V2, "x", 10).unwrap();
+        let mut w = crypto::ChunkWriter::create(&key, &aad, 10, Vec::new()).unwrap();
+        w.write(b"12345").unwrap();
+        assert!(w.finish().is_err(), "shrunk");
+        let mut w = crypto::ChunkWriter::create(&key, &aad, 10, Vec::new()).unwrap();
+        assert!(w.write(&[0u8; crypto::CHUNK + 1]).is_err(), "grew");
+        // And a failed add leaves nothing behind.
+        let m = v.state.main_dir.clone();
+        assert!(v.add_file(&m, "", &d.path().join("missing.bin")).is_err());
+        let left: Vec<_> = fs::read_dir(d.path().join("blobs")).unwrap().flatten().collect();
+        assert!(left.is_empty());
+    }
+
+    #[test]
+    fn keys_never_show_in_debug_output_and_export_leaves_neighbours_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut v, id, data) = vault_with_blob(d.path());
+        let f = &v.state.files[&id];
+        let shown = format!("{f:?}");
+        assert!(!shown.contains(f.key.as_str()) && shown.contains("<redacted>"));
+        let p = Partial { key: f.key.clone(), fmt: 2, version: 1, blake3: String::new(), size: 0, started: 0 };
+        assert!(!format!("{p:?}").contains(f.key.as_str()));
+        // A file named like the old temp name is not touched by an export.
+        let out = d.path().join("out.bin");
+        let neighbour = d.path().join("out.movv-tmp");
+        fs::write(&neighbour, b"keep me").unwrap();
+        v.export_file(&id, &out, false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), data);
+        assert_eq!(fs::read(&neighbour).unwrap(), b"keep me");
+        let stray: Vec<_> = fs::read_dir(d.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".movv-tmp") && e.path() != neighbour).collect();
+        assert!(stray.is_empty(), "no temp file left behind");
+        assert!(v.export_file(&id, &out, false).is_err(), "won't overwrite without force");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn touch_id_unlock_is_optional_and_password_always_works() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::init(d.path(), PW, "Me").unwrap();
+        assert!(!Vault::has_touch_id(d.path()));
+        assert!(v.enable_touch_id("not the password!!").is_err(), "turning it on needs the password");
+        v.enable_touch_id(PW).unwrap();
+        assert!(Vault::has_touch_id(d.path()));
+        drop(v);
+        let v = Vault::unlock_touch_id(d.path()).unwrap();
+        drop(v);
+        drop(Vault::unlock(d.path(), PW).unwrap());
+        // macOS drops the item when fingerprints change: clear error, password still works.
+        crate::touchid::forget_all();
+        assert!(Vault::unlock_touch_id(d.path()).is_err());
+        let mut v = Vault::unlock(d.path(), PW).unwrap();
+        // Turning it off removes the wrapped key; Touch ID can't open the vault any more.
+        v.enable_touch_id(PW).unwrap();
+        v.disable_touch_id().unwrap();
+        assert!(!Vault::has_touch_id(d.path()));
+        drop(v);
+        assert!(Vault::unlock_touch_id(d.path()).is_err());
+        // Recovery with the phrase turns Touch ID off.
+        let mut v = Vault::unlock(d.path(), PW).unwrap();
+        let phrase = v.new_recovery_phrase().unwrap();
+        v.enable_touch_id(PW).unwrap();
+        drop(v);
+        drop(Vault::recover(d.path(), &phrase, "a brand new password").unwrap());
+        assert!(!Vault::has_touch_id(d.path()));
+        // A key from another vault's item doesn't open this one.
+        let mut h = read_header(d.path()).unwrap();
+        crate::touchid::store("x", &[9u8; 32]).unwrap();
+        h.touchid = Some(TouchIdWrap { account: "x".into(), wrapped_key: hex::encode(crypto::seal(&[1u8; 32], TOUCHID_AAD, &[0u8; 32]).unwrap()), created: 0 });
+        write_header(d.path(), &h).unwrap();
+        assert!(Vault::unlock_touch_id(d.path()).is_err());
     }
 
     #[test]
@@ -2158,6 +2592,132 @@ mod tests {
         let from = match v.receive_begin(&o, &inc2).unwrap() { Begin::From(n) => n, _ => 0 };
         assert!(v.receive_finish(&o, &inc2, from, &wrong[from as usize..]).is_err());
         assert!(!v.state.partials.contains_key(&fid2), "bad partial thrown away");
+    }
+
+    /// The key and the 19-byte nonce prefix of an unfinished transfer.
+    fn partial_key_and_prefix(v: &Vault, fid: &str) -> (String, Vec<u8>) {
+        let k = v.state.partials[fid].key.clone();
+        let f = fs::read(v.recv_path(fid)).unwrap();
+        (k.as_str().to_string(), f[..crypto::PREFIX].to_vec())
+    }
+
+    #[test]
+    fn every_resume_uses_a_new_key_and_prefix() {
+        let d = tempfile::tempdir().unwrap();
+        let owner = SecretKey::generate();
+        let (mut v, dir) = joined(d.path(), &owner, &[]);
+        let o = owner.public().to_string();
+        let data: Vec<u8> = (0..(4 * crypto::CHUNK + 77)).map(|i| (i * 7 % 253) as u8).collect();
+        let fid = "c2".repeat(16);
+        let inc = signed(&owner, &dir, &fid, "", "a.bin", &data, 1);
+        assert_eq!(v.receive_begin(&o, &inc).unwrap(), Begin::From(0));
+        assert!(v.receive_finish(&o, &inc, 0, &data[..crypto::CHUNK + 10]).is_err());
+        let first = partial_key_and_prefix(&v, &fid);
+        let mut seen = vec![first];
+        // Interrupted twice more; each attempt must run under a key and prefix never used before.
+        for cut in [2 * crypto::CHUNK + 3, 3 * crypto::CHUNK + 9] {
+            let from = match v.receive_begin(&o, &inc).unwrap() { Begin::From(n) => n, _ => panic!() };
+            let now = partial_key_and_prefix(&v, &fid);
+            assert!(!seen.iter().any(|s| s.0 == now.0), "key reused on resume");
+            assert!(!seen.iter().any(|s| s.1 == now.1), "prefix reused on resume");
+            seen.push(now);
+            assert!(v.receive_finish(&o, &inc, from, &data[from as usize..cut]).is_err());
+        }
+        let from = match v.receive_begin(&o, &inc).unwrap() { Begin::From(n) => n, _ => panic!() };
+        assert_eq!(from, 3 * crypto::CHUNK as u64);
+        assert!(v.receive_finish(&o, &inc, from, &data[from as usize..]).unwrap());
+        let mut out = Vec::new();
+        v.read_file(&fid, &mut out).unwrap();
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn crash_after_last_chunk_then_different_bytes_never_reuses_a_nonce() {
+        let d = tempfile::tempdir().unwrap();
+        let owner = SecretKey::generate();
+        let (mut v, dir) = joined(d.path(), &owner, &[]);
+        let o = owner.public().to_string();
+        let data: Vec<u8> = (0..(2 * crypto::CHUNK + 500)).map(|i| (i % 249) as u8).collect();
+        let fid = "c3".repeat(16);
+        let inc = signed(&owner, &dir, &fid, "", "a.bin", &data, 1);
+        v.receive_begin(&o, &inc).unwrap();
+        // All chunks, the last one included, are written, then the app dies before completing.
+        let mut r = v.receive_prepare(&inc, 0).unwrap();
+        r.run(&data[..]).unwrap();
+        drop(r);
+        let before = partial_key_and_prefix(&v, &fid);
+        let old_file = fs::read(v.recv_path(&fid)).unwrap();
+        // Next attempt starts at the last chunk; a faulty sender sends different bytes there.
+        let from = match v.receive_begin(&o, &inc).unwrap() { Begin::From(n) => n, _ => panic!() };
+        assert_eq!(from, 2 * crypto::CHUNK as u64);
+        let after = partial_key_and_prefix(&v, &fid);
+        assert_ne!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        let mut bad = data.clone();
+        bad[from as usize] ^= 0xff;
+        let mut r = v.receive_prepare(&inc, from).unwrap();
+        r.run(&bad[from as usize..]).unwrap();
+        let path = r.path.clone();
+        let new_file = fs::read(&path).unwrap();
+        // The re-sealed last chunk is under a different key and prefix than the old one.
+        assert_ne!(old_file[..crypto::PREFIX], new_file[..crypto::PREFIX]);
+        assert!(v.receive_complete(&o, r).is_err(), "changed bytes fail the signed hash");
+        assert!(!v.state.files.contains_key(&fid));
+        assert!(!v.state.partials.contains_key(&fid));
+        assert!(!path.exists(), "unverified data is thrown away, never shown as a file");
+    }
+
+    #[test]
+    fn source_changed_during_resume_is_rejected_and_restarts() {
+        let d = tempfile::tempdir().unwrap();
+        let owner = SecretKey::generate();
+        let (mut v, dir) = joined(d.path(), &owner, &[]);
+        let o = owner.public().to_string();
+        let data: Vec<u8> = (0..(3 * crypto::CHUNK)).map(|i| (i % 241) as u8).collect();
+        let fid = "c4".repeat(16);
+        let inc = signed(&owner, &dir, &fid, "", "a.bin", &data, 1);
+        v.receive_begin(&o, &inc).unwrap();
+        assert!(v.receive_finish(&o, &inc, 0, &data[..2 * crypto::CHUNK + 1]).is_err());
+        // The author edits the file: a new signed version with new content and hash.
+        let mut changed = data.clone();
+        changed[10] = 0;
+        let inc2 = signed(&owner, &dir, &fid, "", "a.bin", &changed, 2);
+        // The old partial doesn't match the new version, so nothing is resumed from it.
+        assert_eq!(v.receive_begin(&o, &inc2).unwrap(), Begin::From(0));
+        assert!(v.receive_finish(&o, &inc2, 0, &changed[..]).unwrap());
+        let mut out = Vec::new();
+        v.read_file(&fid, &mut out).unwrap();
+        assert_eq!(out, changed);
+        // Same version re-sent with different bytes after the resume point: the hash catches it.
+        let fid2 = "c5".repeat(16);
+        let inc3 = signed(&owner, &dir, &fid2, "", "b.bin", &data, 1);
+        v.receive_begin(&o, &inc3).unwrap();
+        assert!(v.receive_finish(&o, &inc3, 0, &data[..crypto::CHUNK + 1]).is_err());
+        let from = match v.receive_begin(&o, &inc3).unwrap() { Begin::From(n) => n, _ => panic!() };
+        let mut tail = data[from as usize..].to_vec();
+        tail[100] ^= 1;
+        assert!(v.receive_finish(&o, &inc3, from, &tail[..]).is_err());
+        assert!(!v.state.files.contains_key(&fid2));
+    }
+
+    #[test]
+    fn corrupt_partial_starts_over_instead_of_resuming() {
+        let d = tempfile::tempdir().unwrap();
+        let owner = SecretKey::generate();
+        let (mut v, dir) = joined(d.path(), &owner, &[]);
+        let o = owner.public().to_string();
+        let data: Vec<u8> = (0..(3 * crypto::CHUNK)).map(|i| (i % 239) as u8).collect();
+        let fid = "c6".repeat(16);
+        let inc = signed(&owner, &dir, &fid, "", "a.bin", &data, 1);
+        v.receive_begin(&o, &inc).unwrap();
+        assert!(v.receive_finish(&o, &inc, 0, &data[..2 * crypto::CHUNK + 1]).is_err());
+        // Flip a byte inside the first stored chunk.
+        let p = v.recv_path(&fid);
+        let mut f = fs::read(&p).unwrap();
+        f[crypto::PREFIX + 5] ^= 1;
+        fs::write(&p, f).unwrap();
+        assert_eq!(v.receive_begin(&o, &inc).unwrap(), Begin::From(0));
+        assert!(v.receive_finish(&o, &inc, 0, &data[..]).unwrap());
     }
 
     #[test]

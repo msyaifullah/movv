@@ -57,6 +57,10 @@ struct Status {
     pending_devices: usize,
     has_recovery: bool,
     unread: usize,
+    /// This build runs on macOS, so Touch ID unlock can be offered.
+    touchid_supported: bool,
+    /// Touch ID unlock is turned on for this vault.
+    touchid: bool,
 }
 
 #[derive(Serialize)]
@@ -202,7 +206,9 @@ async fn status(app: State<'_, App>) -> Res<Status> {
         None => (None, None, 0, 0),
     };
     let has_recovery = Vault::has_recovery(&vault::default_home());
-    Ok(Status { initialized, unlocked: s.is_some(), device_name, device_id, pairing_left, queued, pending_devices, has_recovery, unread })
+    let touchid_supported = movv::touchid::supported();
+    let touchid = Vault::has_touch_id(&vault::default_home());
+    Ok(Status { initialized, unlocked: s.is_some(), device_name, device_id, pairing_left, queued, pending_devices, has_recovery, unread, touchid_supported, touchid })
 }
 
 /// What a desktop alert says. With "hide file names" on it names no file or person.
@@ -328,6 +334,37 @@ async fn unlock(app: AppHandle, state: State<'_, App>, password: String) -> Res<
     .map_err(err)?
     .map_err(err)?;
     start(&app, &state, v).await
+}
+
+/// Unlock with Touch ID (macOS shows its own prompt). The password always works too.
+#[tauri::command]
+async fn unlock_touchid(app: AppHandle, state: State<'_, App>) -> Res<()> {
+    if state.vault.lock().unwrap().is_some() {
+        return Ok(());
+    }
+    let v = tokio::task::spawn_blocking(move || -> anyhow::Result<Vault> {
+        let mut v = Vault::unlock_touch_id(&vault::default_home())?;
+        v.purge_expired()?;
+        Ok(v)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
+    start(&app, &state, v).await
+}
+
+/// Turn Touch ID unlock on (needs the password) or off.
+#[tauri::command]
+async fn set_touchid(state: State<'_, App>, on: bool, password: Option<String>) -> Res<()> {
+    let s = shared(&state)?;
+    let pw = Zeroizing::new(password.unwrap_or_default());
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let mut v = s.lock().unwrap_or_else(|e| e.into_inner());
+        if on { v.enable_touch_id(&pw) } else { v.disable_touch_id() }
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
 }
 
 async fn lock_vault(state: &App) {
@@ -496,7 +533,7 @@ fn dir(state: State<'_, App>, id: String, folder: Option<String>) -> Res<DirView
             .filter(|(_, f)| f.dir == id && f.folder == here)
             .map(|(fid, f)| file_view(v, fid, f))
             .collect();
-        files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        files.sort_by_key(|a| a.name.to_lowercase());
         let can_invite = v
             .state
             .devices
@@ -558,7 +595,7 @@ fn all_files(state: State<'_, App>, temporary: bool) -> Res<Vec<FileView>> {
     with(&state, |v| {
         let mut out: Vec<FileView> =
             v.state.files.iter().filter(|(_, f)| !temporary || f.expires_at.is_some()).map(|(id, f)| file_view(v, id, f)).collect();
-        out.sort_by(|a, b| b.edited_at.unwrap_or(b.added_at).cmp(&a.edited_at.unwrap_or(a.added_at)));
+        out.sort_by_key(|f| std::cmp::Reverse(f.edited_at.unwrap_or(f.added_at)));
         out.truncate(1000);
         Ok(out)
     })
@@ -793,7 +830,7 @@ fn devices(state: State<'_, App>) -> Res<Vec<DeviceView>> {
                 queued: v.state.outbox.iter().filter(|o| o.peer() == k).count(),
             })
             .collect();
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.sort_by_key(|a| a.name.to_lowercase());
         Ok(out)
     })
 }
@@ -888,6 +925,7 @@ async fn sync_now(state: State<'_, App>) -> Res<Vec<net::SyncReport>> {
 }
 
 fn main() {
+    movv::harden_process();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -900,24 +938,22 @@ fn main() {
                 eprintln!("tray unavailable: {e}");
             }
             // Started at login: stay in the tray until opened.
-            if std::env::args().any(|a| a == "--hidden") {
-                if let Some(w) = app.get_webview_window("main") {
+            if std::env::args().any(|a| a == "--hidden")
+                && let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
                 }
-            }
             Ok(())
         })
         .on_window_event(|w, e| {
-            if let WindowEvent::CloseRequested { api, .. } = e {
-                if load_prefs(w.app_handle()).keep_running && w.app_handle().tray_by_id("movv").is_some() {
+            if let WindowEvent::CloseRequested { api, .. } = e
+                && load_prefs(w.app_handle()).keep_running && w.app_handle().tray_by_id("movv").is_some() {
                     api.prevent_close();
                     let _ = w.hide();
                     let _ = w.emit("hidden-to-tray", ());
                 }
-            }
         })
         .invoke_handler(tauri::generate_handler![
-            status, init, unlock, lock, recovery_begin, recovery_save, recovery_export, recovery_cancel, recover, targets, copy_item, notices, mark_read, clear_notices, get_notice_prefs, set_notice_prefs, all_files, file_activity, copy_secret, delete_dir, delete_folder, home, dir, create_dir, add_files, add_folder, create_folder, export_file, get_settings, set_settings, create_text, read_text, save_text, keep_file, delete_file, share, unshare,
+            status, init, unlock, unlock_touchid, set_touchid, lock, recovery_begin, recovery_save, recovery_export, recovery_cancel, recover, targets, copy_item, notices, mark_read, clear_notices, get_notice_prefs, set_notice_prefs, all_files, file_activity, copy_secret, delete_dir, delete_folder, home, dir, create_dir, add_files, add_folder, create_folder, export_file, get_settings, set_settings, create_text, read_text, save_text, keep_file, delete_file, share, unshare,
             devices, untrust, open_pairing, close_pairing, pair_start, pair_code, pair_cancel, audit, sync_now
         ])
         .run(tauri::generate_context!())

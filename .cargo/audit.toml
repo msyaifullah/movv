@@ -1,0 +1,11 @@
+# cargo audit settings. Every ignored advisory needs a written reason and a review date.
+[advisories]
+ignore = [
+  # RUSTSEC-2026-0620, curve25519-dalek 4.1.3 (AVX-512 backend, wrong scalar multiplication).
+  # Reached only through spake2 0.4.0 (pairing). For 4.0.0-4.1.3 the AVX-512 backend is only
+  # compiled with a nightly compiler; movv is always built with stable Rust (CI uses
+  # dtolnay/rust-toolchain@stable), so the affected code isn't in movv builds.
+  # No spake2 release uses curve25519-dalek >= 5.1.0 yet. Remove this when one does.
+  # Reviewed 2026-12-25.
+  "RUSTSEC-2026-0620",
+]
