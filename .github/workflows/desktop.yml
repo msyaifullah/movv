@@ -1,0 +1,237 @@
+# Builds movv for macOS (separate Apple Silicon and Intel apps), Windows and Linux (.deb, .rpm).
+#
+# - Push a tag like v0.1.0-rc.1, or a branch named release/v0.1.0-rc.1
+#   → a public pre-release anyone can download (the tag is created for you).
+# - Push a tag like v0.1.0, or a branch named release/v0.1.0 → a public release.
+# - "Run workflow" in the Actions tab → a draft release only you can see.
+#
+# Each release gets the installers plus a SHA256SUMS file per platform.
+#
+# Signing is automatic when the secrets in SIGNING.md are set; without them the
+# installers are built unsigned.
+name: desktop
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    branches: ["release/v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Core tests
+        run: cargo test --release -p movv
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # One small download per Mac type instead of a universal app holding both.
+          # Built on Intel runners: GitHub's Apple Silicon runners are often short of capacity.
+          - platform: macos-15-intel
+            label: macOS-AppleSilicon
+            zip: macos-apple-silicon
+            args: --target aarch64-apple-darwin
+            out: target/aarch64-apple-darwin/release/bundle
+          - platform: macos-15-intel
+            label: macOS-Intel
+            zip: macos-intel
+            args: --target x86_64-apple-darwin
+            out: target/x86_64-apple-darwin/release/bundle
+          - platform: windows-latest
+            label: Windows
+            zip: windows
+            args: ""
+            out: target/release/bundle
+          # .deb and .rpm only: an AppImage carries its own web engine (~80 MB).
+          - platform: ubuntu-24.04
+            label: Linux
+            zip: linux
+            args: --bundles deb,rpm
+            out: target/release/bundle
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Release name
+        shell: bash
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/*) echo "RELEASE_TAG=$GITHUB_REF_NAME" >> "$GITHUB_ENV" ;;
+            refs/heads/release/*) echo "RELEASE_TAG=${GITHUB_REF_NAME#release/}" >> "$GITHUB_ENV" ;;
+            *) echo "RELEASE_TAG=" >> "$GITHUB_ENV" ;;
+          esac
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ startsWith(matrix.platform, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev
+
+      - name: macOS signing and notarization (only if secrets are set)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "Signing with: $APPLE_SIGNING_IDENTITY"
+            {
+              echo "APPLE_CERTIFICATE=$APPLE_CERTIFICATE"
+              echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
+              echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
+            } >> "$GITHUB_ENV"
+            if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+              echo "Notarizing with Apple ID for team $APPLE_TEAM_ID"
+              { echo "APPLE_ID=$APPLE_ID"; echo "APPLE_PASSWORD=$APPLE_PASSWORD"; echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"; } >> "$GITHUB_ENV"
+            else
+              echo "::warning::Signed but not notarized: set APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID to notarize."
+            fi
+          else
+            # Ad-hoc signature: not trusted by Gatekeeper, but lets the app run on Apple Silicon
+            # after testers remove the quarantine flag (see INSTALL.md).
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "::warning::No Apple signing secrets: building an ad-hoc signed test app."
+          fi
+
+      - name: Windows signing (only if secrets are set)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if ($env:WINDOWS_CERTIFICATE) {
+            $pfx = Join-Path $env:RUNNER_TEMP "movv-sign.pfx"
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $pw = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pw
+            Remove-Item $pfx
+            $cfg = @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint } } } | ConvertTo-Json -Depth 5
+            Set-Content -Path desktop/src-tauri/tauri.sign.json -Value $cfg
+            "TAURI_EXTRA_ARGS=--config src-tauri/tauri.sign.json" | Out-File -FilePath $env:GITHUB_ENV -Append
+            Write-Host "Signing with certificate $($cert.Subject)"
+          } else {
+            Write-Host "::warning::No Windows signing secrets: building an unsigned installer."
+          }
+
+      - name: Install Tauri CLI
+        working-directory: desktop
+        run: npm install
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tagName: ${{ env.RELEASE_TAG != '' && env.RELEASE_TAG || 'movv-v__VERSION__' }}
+          releaseName: ${{ env.RELEASE_TAG != '' && format('movv {0}', env.RELEASE_TAG) || 'movv v__VERSION__ (draft)' }}
+          releaseBody: |
+            ## Download
+
+            | System | File |
+            |---|---|
+            | macOS, Apple Silicon (M1–M4) | `movv_*_aarch64.dmg`, or `movv-*-macos-apple-silicon.zip` |
+            | macOS, Intel | `movv_*_x64.dmg`, or `movv-*-macos-intel.zip` |
+            | Windows | `movv_*_x64-setup.exe` (or the `.msi`), or `movv-*-windows.zip` (no install) |
+            | Linux | `.deb` (Ubuntu, Debian) or `.rpm` (Fedora) |
+
+            Not sure which Mac you have?  → About This Mac: "Chip: Apple M…" means Apple Silicon.
+
+            Every device you share with needs this version or newer.
+
+            ## Install a test build (not signed yet)
+
+            **macOS**
+            1. Open the DMG (or unzip the .zip).
+            2. Drag **movv** into the **Applications** folder.
+            3. Open **Terminal** and run:
+               `xattr -dr com.apple.quarantine "/Applications/movv.app"`
+            4. Open **movv**.
+
+            **Windows**
+            1. Run the `-setup.exe`. If "Windows protected your PC" appears, click **More info → Run anyway**.
+            2. Or unzip `movv-*-windows.zip` and run `movv.exe`.
+
+            **Linux**
+            - `.deb`: `sudo apt install ./movv_*_amd64.deb`
+            - `.rpm`: `sudo dnf install ./movv-*.x86_64.rpm`
+
+            Only do step 3 on macOS for files from this page. Check them first against `SHA256SUMS-*.txt`:
+            `shasum -a 256 <file>` (macOS, Linux) or `Get-FileHash <file>` (Windows).
+          releaseDraft: ${{ env.RELEASE_TAG == '' }}
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
+          args: ${{ matrix.args }} ${{ env.TAURI_EXTRA_ARGS }}
+
+      - name: Zip for testers
+        shell: bash
+        run: |
+          NAME="movv-${RELEASE_TAG:-test}"
+          mkdir -p "${{ matrix.out }}/zip"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            APP=$(find "${{ matrix.out }}/macos" -maxdepth 1 -name '*.app' | head -1)
+            ditto -c -k --keepParent "$APP" "${{ matrix.out }}/zip/$NAME-${{ matrix.zip }}.zip"
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            mkdir -p zipdir && cp target/release/movv-desktop.exe zipdir/movv.exe
+            7z a -tzip "${{ matrix.out }}/zip/$NAME-windows.zip" ./zipdir/movv.exe >/dev/null
+          fi
+          ls -la "${{ matrix.out }}/zip"
+
+      - name: Checksums
+        shell: bash
+        run: |
+          cd "${{ matrix.out }}"
+          find . -maxdepth 2 -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*-setup.exe' -o -name '*.deb' -o -name '*.rpm' -o -name '*.zip' \) -print0 \
+            | xargs -0 $(command -v sha256sum >/dev/null && echo sha256sum || echo "shasum -a 256") > "$GITHUB_WORKSPACE/SHA256SUMS-${{ matrix.label }}.txt"
+          cat "$GITHUB_WORKSPACE/SHA256SUMS-${{ matrix.label }}.txt"
+
+      - name: Attach checksums to the release
+        if: env.RELEASE_TAG != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          gh release upload "$RELEASE_TAG" "SHA256SUMS-${{ matrix.label }}.txt" "${{ matrix.out }}"/zip/*.zip --clobber --repo "${{ github.repository }}"
+
+      - name: Verify signature (macOS)
+        if: runner.os == 'macOS' && env.APPLE_SIGNING_IDENTITY != '' && env.APPLE_SIGNING_IDENTITY != '-'
+        run: |
+          APP=$(find "${{ matrix.out }}/macos" -maxdepth 1 -name '*.app' | head -1)
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          spctl --assess --type execute --verbose=4 "$APP" || echo "::warning::Gatekeeper assessment failed (not notarized yet?)"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: movv-${{ matrix.label }}
+          path: |
+            ${{ matrix.out }}/**/*.dmg
+            ${{ matrix.out }}/**/*.msi
+            ${{ matrix.out }}/**/*-setup.exe
+            ${{ matrix.out }}/**/*.deb
+            ${{ matrix.out }}/**/*.rpm
+            ${{ matrix.out }}/zip/*.zip
+            SHA256SUMS-${{ matrix.label }}.txt
+          if-no-files-found: warn
