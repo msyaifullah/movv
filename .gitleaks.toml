@@ -1,0 +1,16 @@
+# Secret-scan settings (gitleaks). Every default rule stays on for the whole repository.
+#
+# The one exception: the test vaults in tests/fixtures/. Their vault.json holds a data key
+# *encrypted* under a test-only password that is published in the fixture's README, so it
+# protects nothing, but the scanner can't tell it from a real key. Old-format vaults are needed
+# to prove upgrades still open existing vaults (tests/compat.rs).
+#
+# Approved by the maintainer on 2026-12-26 (pull request #17). Keep this list exactly this
+# narrow: never add other paths, rules or patterns without the maintainer's approval.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test-only vault fixtures (encrypted under a published test password)"
+paths = ['''^tests/fixtures/vault-[0-9][^/]*/vault\.json$''']
