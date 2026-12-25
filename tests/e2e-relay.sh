@@ -9,7 +9,7 @@ R() { MOVV_HOME=$T/r $M "$@"; }
 P() { MOVV_HOME=$T/p $M "$@"; }
 N() { MOVV_HOME=$T/n $M "$@"; }
 step() { echo; echo "=== $1"; }
-stop() { pkill -INT -f "movv serve" 2>/dev/null; sleep 2; }
+stop() { pkill -INT -f "movv serve" 2>/dev/null; while pgrep -f "movv serve" >/dev/null; do sleep 0.2; done; }
 pair_with_ravi() { # $1 = function name of the requester
   (R serve --pairing > $T/r-pair.log 2>&1 &); sleep 4
   rm -f $T/fifo; mkfifo $T/fifo
@@ -47,6 +47,13 @@ N audit --last 3 | grep -E "received|Verified"
 
 step "Nani (viewer) tries to add a file: refused locally"
 echo hi > $T/x.txt; N put Family $T/x.txt 2>&1 | tail -1
+
+step "Nani saved a copy of Priya's photo: the receipt reaches Priya through Ravi"
+(R serve > $T/r.log 2>&1 &); sleep 4
+N sync | tail -1; stop
+(P serve > $T/p.log 2>&1 &); sleep 4
+R sync | tail -1; stop
+P notifications | grep -E "saved a decrypted copy of beach.jpg" && echo "RECEIPT RELAYED" || echo "RECEIPT NOT RELAYED"
 
 step "big transfer interrupted, then resumed"
 head -c 400000000 /dev/urandom > $T/video.mov

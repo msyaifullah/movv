@@ -125,6 +125,13 @@ pub struct FileMeta {
     pub author: String,
     #[serde(default)]
     pub sig: String,
+    /// Devices that have this version (filled in as deliveries succeed).
+    #[serde(default)]
+    pub delivered_to: BTreeSet<String>,
+    #[serde(default)]
+    pub delivered_noticed: bool,
+    #[serde(default)]
+    pub expiry_warned: bool,
 }
 
 /// A file version as sent between devices. The author's signature covers every field,
@@ -234,20 +241,94 @@ pub fn file_digest(dir: &str, file: &str, folder: &str, name: &str, size: u64, b
 pub enum Outgoing {
     Invite { peer: String, dir: String },
     File { peer: String, file: String },
+    /// "I opened / saved a copy of your file", for the file's author.
+    Receipt { peer: String, receipt: Receipt },
 }
 
 impl Outgoing {
     pub fn peer(&self) -> &str {
         match self {
-            Outgoing::Invite { peer, .. } | Outgoing::File { peer, .. } => peer,
+            Outgoing::Invite { peer, .. } | Outgoing::File { peer, .. } | Outgoing::Receipt { peer, .. } => peer,
         }
     }
 }
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptKind {
+    Opened,
+    Saved,
+}
+
+/// Signed by the device that opened the file, so the owner can pass it on without being able to fake one.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub file: String,
+    pub dir: String,
+    pub kind: ReceiptKind,
+    pub by: String,
+    pub at: u64,
+    pub sig: String,
+}
+
+pub fn receipt_digest(file: &str, dir: &str, kind: ReceiptKind, by: &str, at: u64) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("movv receipt signature v1");
+    for part in [file, dir, if kind == ReceiptKind::Opened { "opened" } else { "saved" }, by] {
+        h.update(&(part.len() as u32).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    h.update(&at.to_be_bytes());
+    *h.finalize().as_bytes()
+}
+
+/// What this device wants to be told about.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct NoticePrefs {
+    pub delivered: bool,
+    pub opened: bool,
+    pub saved: bool,
+    pub changed: bool,
+    pub expiring: bool,
+    pub desktop: bool,
+    pub hide_names: bool,
+    /// Send receipts when this device opens or saves someone else's file. Off = no receipts either way.
+    pub send_receipts: bool,
+}
+
+impl Default for NoticePrefs {
+    fn default() -> Self {
+        NoticePrefs { delivered: true, opened: true, saved: true, changed: true, expiring: true, desktop: true, hide_names: false, send_receipts: true }
+    }
+}
+
+/// One entry in the notification list.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Notice {
+    pub id: u64,
+    pub at: u64,
+    /// opened, saved, delivered, changed, added, expiring, pairing, refused
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub read: bool,
+}
+
+/// Called for each new notice (the desktop app shows an alert). Gets the device's preferences.
+pub type NoticeHook = Box<dyn Fn(&Notice, &NoticePrefs) + Send>;
+const MAX_NOTICES: usize = 300;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Settings {
     pub temp_days: u64,
     pub max_file_bytes: u64,
+    #[serde(default)]
+    pub notices: NoticePrefs,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -271,6 +352,13 @@ pub struct State {
     /// The personal directory created with the vault ("My vault"). It never leaves this computer.
     #[serde(default)]
     pub main_dir: String,
+    #[serde(default)]
+    pub notices: Vec<Notice>,
+    #[serde(default)]
+    pub notice_seq: u64,
+    /// When this device last sent a receipt for a file ("file:kind" → time), to avoid repeats.
+    #[serde(default)]
+    pub receipts_sent: BTreeMap<String, u64>,
 }
 
 impl Drop for State {
@@ -379,6 +467,8 @@ pub struct Vault {
     key: Key,
     pub state: State,
     _lock: File,
+    /// Told about every new notice (not saved).
+    pub on_notice: Option<NoticeHook>,
 }
 
 impl std::fmt::Debug for Vault {
@@ -505,11 +595,14 @@ impl Vault {
             files: BTreeMap::new(),
             outbox: Vec::new(),
             audit_head: AuditHead::default(),
-            settings: Settings { temp_days: 7, max_file_bytes: 20 * 1024 * 1024 * 1024 },
+            settings: Settings { temp_days: 7, max_file_bytes: 20 * 1024 * 1024 * 1024, notices: NoticePrefs::default() },
             partials: BTreeMap::new(),
             main_dir,
+            notices: Vec::new(),
+            notice_seq: 0,
+            receipts_sent: BTreeMap::new(),
         };
-        let mut v = Vault { home: home.to_path_buf(), key: data_key, state, _lock: lock };
+        let mut v = Vault { home: home.to_path_buf(), key: data_key, state, _lock: lock, on_notice: None };
         write_header(home, &header)?;
         v.audit("vault_created", format!("device name '{}'", v.state.device_name))?;
         Ok(v)
@@ -532,7 +625,7 @@ impl Vault {
         let sealed = fs::read(home.join("state.enc")).context("vault state missing")?;
         let pt = crypto::open(&key, STATE_AAD, &sealed)?;
         let state: State = serde_json::from_slice(&pt).context("corrupt vault state")?;
-        let mut v = Vault { home: home.to_path_buf(), key, state, _lock: lock };
+        let mut v = Vault { home: home.to_path_buf(), key, state, _lock: lock, on_notice: None };
         v.reconcile_audit().context("AUDIT LOG FAILED VERIFICATION")?;
         v.migrate()?;
         Ok(v)
@@ -942,6 +1035,9 @@ impl Vault {
             folder: folder.to_string(),
             author: me,
             sig: String::new(),
+            delivered_to: BTreeSet::new(),
+            delivered_noticed: false,
+            expiry_warned: false,
         }
     }
 
@@ -1205,6 +1301,8 @@ impl Vault {
         m.version = version;
         m.edited_by = Some(me);
         m.edited_at = Some(now());
+        m.delivered_to.clear();
+        m.delivered_noticed = false;
         self.stamp_mine(id)?;
         self.queue_file_to_members(&f.dir, id, &[]);
         let dname = self.state.dirs.get(&f.dir).map(|d| d.name.clone()).unwrap_or_default();
@@ -1322,7 +1420,11 @@ impl Vault {
             m.edited_at = Some(now());
             m.author = inc.author.clone();
             m.sig = inc.sig.clone();
+            m.delivered_to.clear();
+            m.delivered_noticed = false;
             self.audit("file_updated", format!("{shown} in {dname} to version {} by {author_label}{via} (was {})", inc.version, e.version))?;
+            let who = self.person(&inc.author);
+            self.notice("changed", format!("{who} saved version {} of {}", inc.version, inc.name), dname.clone(), Some(inc.file.clone()), Some(inc.dir.clone()));
         } else {
             let days = self.state.settings.temp_days;
             self.state.files.insert(
@@ -1342,9 +1444,14 @@ impl Vault {
                     folder: inc.folder.clone(),
                     author: inc.author.clone(),
                     sig: inc.sig.clone(),
+                    delivered_to: BTreeSet::new(),
+                    delivered_noticed: false,
+                    expiry_warned: false,
                 },
             );
             self.audit("file_received", format!("{shown} ({} bytes) in {dname} from {author_label}{via}, temporary for {days} days", inc.size))?;
+            let who = self.person(&inc.author);
+            self.notice("added", format!("{who} added {}", inc.name), dname.clone(), Some(inc.file.clone()), Some(inc.dir.clone()));
         }
         // As owner, pass it on to members who haven't paired with the author.
         if self.state.dirs[&inc.dir].owner == self.me() {
@@ -1405,6 +1512,7 @@ impl Vault {
         fs::rename(&tmp, out)?;
         let name = self.state.files[id].name.clone();
         self.audit("file_exported", format!("{name} to {}", out.display()))?;
+        self.send_receipt(id, ReceiptKind::Saved);
         self.save()
     }
 
@@ -1438,6 +1546,22 @@ impl Vault {
     /// Delete temporary files whose time is up. Returns how many were removed.
     pub fn purge_expired(&mut self) -> Result<usize> {
         let t = now();
+        let soon: Vec<(String, String, String, u64)> = self
+            .state
+            .files
+            .iter()
+            .filter(|(_, f)| !f.expiry_warned && f.expires_at.is_some_and(|e| e > t && e - t <= 2 * 86_400))
+            .map(|(k, f)| (k.clone(), f.name.clone(), f.dir.clone(), f.expires_at.unwrap_or(t)))
+            .collect();
+        for (id, name, dir, e) in &soon {
+            self.state.files.get_mut(id).unwrap().expiry_warned = true;
+            let days = (e - t).div_ceil(86_400);
+            let dname = self.state.dirs.get(dir).map(|d| d.name.clone()).unwrap_or_default();
+            self.notice("expiring", format!("{name} will be removed in {days} day{}", if days == 1 { "" } else { "s" }), format!("{dname} · keep it to stop that"), Some(id.clone()), Some(dir.clone()));
+        }
+        if !soon.is_empty() {
+            self.save()?;
+        }
         let expired: Vec<(String, String)> = self
             .state
             .files
@@ -1471,6 +1595,152 @@ impl Vault {
             }
         }
         Ok(expired.len())
+    }
+
+    // ---------- notifications and receipts ----------
+
+    /// A short name for a device: "You", its name, or a short id.
+    pub fn person(&self, id: &str) -> String {
+        if id == self.me() {
+            return "You".into();
+        }
+        self.state.devices.get(id).map(|d| d.name.clone()).unwrap_or_else(|| {
+            self.state.dirs.values().find_map(|d| d.member_names.get(id).cloned()).unwrap_or_else(|| short(id))
+        })
+    }
+
+    /// Add a notice if this device wants that kind, and tell the hook. Callers save.
+    pub fn notice(&mut self, kind: &str, title: String, detail: String, file: Option<String>, dir: Option<String>) {
+        let p = &self.state.settings.notices;
+        let wanted = match kind {
+            "delivered" => p.delivered,
+            "opened" => p.opened && p.send_receipts,
+            "saved" => p.saved && p.send_receipts,
+            "changed" | "added" => p.changed,
+            "expiring" => p.expiring,
+            _ => true, // pairing requests and refused devices are always shown
+        };
+        if !wanted {
+            return;
+        }
+        self.state.notice_seq += 1;
+        let n = Notice { id: self.state.notice_seq, at: now(), kind: kind.into(), title, detail, file, dir, read: false };
+        if let Some(h) = &self.on_notice {
+            h(&n, &self.state.settings.notices);
+        }
+        self.state.notices.push(n);
+        let extra = self.state.notices.len().saturating_sub(MAX_NOTICES);
+        self.state.notices.drain(..extra);
+    }
+
+    pub fn unread_notices(&self) -> usize {
+        self.state.notices.iter().filter(|n| !n.read).count()
+    }
+
+    /// Mark notices read (all of them when `ids` is empty).
+    pub fn mark_read(&mut self, ids: &[u64]) -> Result<()> {
+        for n in self.state.notices.iter_mut() {
+            if ids.is_empty() || ids.contains(&n.id) {
+                n.read = true;
+            }
+        }
+        self.save()
+    }
+
+    pub fn clear_notices(&mut self) -> Result<()> {
+        self.state.notices.clear();
+        self.save()
+    }
+
+    pub fn set_notice_prefs(&mut self, p: NoticePrefs) -> Result<()> {
+        if p.send_receipts != self.state.settings.notices.send_receipts {
+            self.audit("receipts_setting", if p.send_receipts { "this device sends open and save receipts".into() } else { "this device no longer sends receipts".into() })?;
+        }
+        self.state.settings.notices = p;
+        self.save()
+    }
+
+    /// Tell the device that added a file that this device opened it or saved a decrypted copy.
+    /// Sent only for shared files someone else wrote, at most once an hour per file and kind.
+    pub fn send_receipt(&mut self, id: &str, kind: ReceiptKind) {
+        let me = self.me();
+        let Some(f) = self.state.files.get(id).cloned() else { return };
+        let Some(d) = self.state.dirs.get(&f.dir).cloned() else { return };
+        // Receipts go to whoever added the file, even if someone else edited it since.
+        let to = f.added_by.clone();
+        if !self.state.settings.notices.send_receipts || d.kind != DirKind::Shared || to.is_empty() || to == me {
+            return;
+        }
+        let key = format!("{id}:{}", if kind == ReceiptKind::Opened { "opened" } else { "saved" });
+        let t = now();
+        if self.state.receipts_sent.get(&key).is_some_and(|last| t < last + 3600) {
+            return;
+        }
+        // Straight to the author if paired; otherwise via the directory's owner, who passes it on.
+        let peer = if self.is_trusted(&to) && d.members.contains_key(&to) {
+            to.clone()
+        } else if d.owner != me && self.is_trusted(&d.owner) {
+            d.owner.clone()
+        } else {
+            return;
+        };
+        let Ok(secret) = self.secret_key() else { return };
+        let sig = hex::encode(secret.sign(&receipt_digest(id, &f.dir, kind, &me, t)).to_bytes());
+        let receipt = Receipt { file: id.into(), dir: f.dir.clone(), kind, by: me, at: t, sig };
+        self.state.receipts_sent.insert(key, t);
+        self.queue(Outgoing::Receipt { peer, receipt });
+        let _ = self.save();
+    }
+
+    /// A receipt arrived from `sender`. Shown if this device wrote the file, passed on if this device owns the directory.
+    pub fn receive_receipt(&mut self, sender: &str, r: Receipt) -> Result<()> {
+        let me = self.me();
+        let by: PublicKey = r.by.parse().map_err(|_| anyhow!("bad receipt"))?;
+        let sig: [u8; 64] = hex::decode(&r.sig)?.try_into().map_err(|_| anyhow!("bad receipt signature"))?;
+        by.verify(&receipt_digest(&r.file, &r.dir, r.kind, &r.by, r.at), &iroh::Signature::from_bytes(&sig))
+            .map_err(|_| anyhow!("receipt signature is not valid"))?;
+        ensure!(r.at <= now() + 600, "receipt is from the future");
+        let Some(f) = self.state.files.get(&r.file).cloned() else { return Ok(()) };
+        let d = self.state.dirs.get(&r.dir).cloned().ok_or_else(|| anyhow!("unknown directory"))?;
+        ensure!(f.dir == r.dir && d.kind == DirKind::Shared, "receipt doesn't match the file");
+        ensure!(d.members.contains_key(&r.by), "receipt from a device that isn't a member");
+        ensure!(sender == r.by || sender == d.owner, "receipts may only come from the device itself or the directory owner");
+        if r.by == me {
+            return Ok(());
+        }
+        if f.added_by == me {
+            let who = self.person(&r.by);
+            let (kind, title, what) = match r.kind {
+                ReceiptKind::Opened => ("opened", format!("{who} opened {}", f.name), "opened"),
+                ReceiptKind::Saved => ("saved", format!("{who} saved a decrypted copy of {}", f.name), "saved a decrypted copy of"),
+            };
+            let detail = if r.kind == ReceiptKind::Saved { format!("{} · the copy is outside their vault", d.name) } else { d.name.clone() };
+            self.audit("receipt", format!("{who} {what} {} in {}", join_folder(&f.folder, &f.name), d.name))?;
+            self.notice(kind, title, detail, Some(r.file.clone()), Some(r.dir.clone()));
+        } else if d.owner == me && f.added_by != sender && self.is_trusted(&f.added_by) && d.members.contains_key(&f.added_by) {
+            self.queue(Outgoing::Receipt { peer: f.added_by.clone(), receipt: r });
+        }
+        self.save()
+    }
+
+    /// Record that `peer` now has this version of a file; notice once every member has it.
+    pub fn mark_delivered(&mut self, file: &str, peer: &str) {
+        let me = self.me();
+        let Some(f) = self.state.files.get_mut(file) else { return };
+        f.delivered_to.insert(peer.to_string());
+        if f.delivered_noticed || f.author != me {
+            return;
+        }
+        let Some(d) = self.state.dirs.get(&f.dir) else { return };
+        // Members this device delivers to itself; the owner passes files on to the rest.
+        let others: Vec<&String> = d.members.keys().filter(|m| **m != me && self.state.devices.contains_key(*m)).collect();
+        if others.is_empty() || !others.iter().all(|m| f.delivered_to.contains(*m)) {
+            return;
+        }
+        f.delivered_noticed = true;
+        let (name, dir, dname, n) = (f.name.clone(), f.dir.clone(), d.name.clone(), others.len());
+        let all = if n == 1 { "the other device".to_string() } else { format!("all {n} devices") };
+        self.notice("delivered", format!("{name} delivered to {all}"), dname, Some(file.to_string()), Some(dir));
     }
 
     // ---------- audit log ----------
@@ -2017,6 +2287,90 @@ mod tests {
         mem.insert(v.me(), Role::Viewer);
         v.apply_invite(&o, &ro, "Ravi's", &o, mem).unwrap();
         assert!(v.copy_file(&a, &ro, "", false).is_err());
+    }
+
+
+    #[test]
+    fn receipts_and_notifications() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = Vault::init(&d.path().join("a"), PW, "Ravi").unwrap();
+        let mut b = Vault::init(&d.path().join("b"), PW, "Nani").unwrap();
+        let (am, bm) = (a.me(), b.me());
+        a.trust(&bm, "Nani").unwrap();
+        b.trust(&am, "Ravi").unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let s2 = seen.clone();
+        a.on_notice = Some(Box::new(move |n, _| s2.lock().unwrap().push(n.title.clone())));
+
+        // Ravi shares a file with Nani, who receives it.
+        let dir = a.create_dir("Family").unwrap();
+        let f = a.create_text_file(&dir, "", "plan.md", "# Plan").unwrap();
+        a.add_member(&dir, &bm, Role::Viewer).unwrap();
+        let dd = a.state.dirs[&dir].clone();
+        b.apply_invite(&am, &dir, &dd.name, &dd.owner, dd.members.clone()).unwrap();
+        let inc = a.outgoing(&f, &bm).unwrap();
+        b.receive_file(&am, &inc, &b"# Plan"[..]).unwrap();
+        assert!(b.state.notices.iter().any(|n| n.kind == "added" && n.title == "Ravi added plan.md"));
+
+        // Delivery to every member is noticed once.
+        a.mark_delivered(&f, &bm);
+        a.mark_delivered(&f, &bm);
+        assert_eq!(a.state.notices.iter().filter(|n| n.kind == "delivered").count(), 1);
+        assert_eq!(seen.lock().unwrap().last().unwrap(), "plan.md delivered to the other device");
+
+        // Nani opens it: one signed receipt goes to Ravi, repeats within the hour are skipped.
+        b.send_receipt(&f, ReceiptKind::Opened);
+        b.send_receipt(&f, ReceiptKind::Opened);
+        let receipts: Vec<Receipt> = b.state.outbox.iter().filter_map(|o| match o { Outgoing::Receipt { peer, receipt } if *peer == am => Some(receipt.clone()), _ => None }).collect();
+        assert_eq!(receipts.len(), 1);
+        let r = receipts[0].clone();
+        a.receive_receipt(&bm, r.clone()).unwrap();
+        assert!(a.state.notices.iter().any(|n| n.kind == "opened" && n.title == "Nani opened plan.md"));
+        assert!(a.audit_entries().unwrap().iter().any(|e| e.event == "receipt"));
+
+        // Forged or misrouted receipts are refused.
+        let mut bad = r.clone();
+        bad.at += 1;
+        assert!(a.receive_receipt(&bm, bad).is_err(), "changed receipt fails its signature");
+        let stranger = SecretKey::generate().public().to_string();
+        assert!(a.receive_receipt(&stranger, r.clone()).is_err(), "only the reader or the owner may deliver it");
+
+        // Exporting sends a "saved" receipt.
+        let out = d.path().join("plan-copy.md");
+        b.export_file(&f, &out, false).unwrap();
+        let saved = b.state.outbox.iter().find_map(|o| match o { Outgoing::Receipt { receipt, .. } if receipt.kind == ReceiptKind::Saved => Some(receipt.clone()), _ => None }).unwrap();
+        a.receive_receipt(&bm, saved).unwrap();
+        assert!(a.state.notices.iter().any(|n| n.title == "Nani saved a decrypted copy of plan.md"));
+
+        // Receipts off on the reader: nothing sent. Off on the author: nothing shown.
+        b.state.receipts_sent.clear();
+        let mut p = b.state.settings.notices.clone();
+        p.send_receipts = false;
+        b.set_notice_prefs(p).unwrap();
+        let before = b.state.outbox.len();
+        b.send_receipt(&f, ReceiptKind::Opened);
+        assert_eq!(b.state.outbox.len(), before);
+        let mut p = a.state.settings.notices.clone();
+        p.send_receipts = false;
+        a.set_notice_prefs(p).unwrap();
+        let n = a.state.notices.len();
+        a.receive_receipt(&bm, r).unwrap();
+        assert_eq!(a.state.notices.len(), n);
+
+        // Expiring received files are announced once.
+        b.state.files.get_mut(&f).unwrap().expires_at = Some(now() + 86_400);
+        b.purge_expired().unwrap();
+        b.purge_expired().unwrap();
+        assert_eq!(b.state.notices.iter().filter(|n| n.kind == "expiring").count(), 1);
+
+        // Read state and persistence.
+        assert!(a.unread_notices() > 0);
+        a.mark_read(&[]).unwrap();
+        assert_eq!(a.unread_notices(), 0);
+        let home = d.path().join("a");
+        drop(a);
+        let a = Vault::unlock(&home, PW).unwrap();
+        assert!(a.state.notices.len() >= 3 && !a.state.settings.notices.send_receipts);
     }
 
 }

@@ -108,6 +108,11 @@ enum Cmd {
         #[arg(long = "move")]
         remove: bool,
     },
+    /// Show notifications (files opened, saved, delivered, changed …) and mark them read
+    Notifications {
+        #[arg(long, default_value_t = 20)]
+        last: usize,
+    },
     /// Keep a received file instead of letting it expire
     Keep { dir: String, name: String },
     /// Delete a file from this device
@@ -396,10 +401,22 @@ async fn run() -> Result<()> {
             println!("Decrypted to {} (this copy is not encrypted).", out.display());
         }
         Cmd::Cat { dir, name } => {
-            let v = open()?;
+            let mut v = open()?;
             let d = v.find_dir(&dir)?;
             let f = v.find_path(&d, &name)?;
             print!("{}", v.read_text(&f)?.as_str());
+            v.send_receipt(&f, vault::ReceiptKind::Opened);
+        }
+        Cmd::Notifications { last } => {
+            let mut v = open()?;
+            let n = v.state.notices.len();
+            for x in v.state.notices.iter().skip(n.saturating_sub(last)) {
+                println!("{} {:<11} {:<10} {}  ({})", if x.read { " " } else { "*" }, when(x.at), x.kind, x.title, x.detail);
+            }
+            if n == 0 {
+                println!("No notifications.");
+            }
+            v.mark_read(&[])?;
         }
         Cmd::Write { dir, name } => {
             use std::io::Read;

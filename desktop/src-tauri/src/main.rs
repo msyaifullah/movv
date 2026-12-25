@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use movv::net::{self, Event, Notify, Service, Shared};
-use movv::vault::{self, AuditEntry, DirKind, Role, Vault};
+use movv::vault::{self, AuditEntry, DirKind, Notice, NoticePrefs, Role, Vault};
 use serde::Serialize;
 use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
@@ -15,6 +15,8 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_notification::NotificationExt;
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -54,6 +56,7 @@ struct Status {
     queued: usize,
     pending_devices: usize,
     has_recovery: bool,
+    unread: usize,
 }
 
 #[derive(Serialize)]
@@ -89,6 +92,38 @@ struct FileView {
     version: u64,
     edited_at: Option<u64>,
     folder: String,
+    dir: String,
+    dir_name: String,
+    edited_by: Option<String>,
+    author: String,
+    signed: bool,
+    mine: bool,
+    delivered: usize,
+    recipients: usize,
+}
+
+fn file_view(v: &Vault, fid: &str, f: &vault::FileMeta) -> FileView {
+    let me = v.me();
+    let d = v.state.dirs.get(&f.dir);
+    FileView {
+        id: fid.to_string(),
+        name: f.name.clone(),
+        size: f.size,
+        added_by: if f.added_by == me { "You".into() } else { v.device_label(&f.added_by) },
+        added_at: f.added_at,
+        expires_at: f.expires_at,
+        version: f.version,
+        edited_at: f.edited_at,
+        folder: f.folder.clone(),
+        dir: f.dir.clone(),
+        dir_name: d.map(|d| d.name.clone()).unwrap_or_default(),
+        edited_by: f.edited_by.as_deref().map(|x| v.person(x)),
+        author: v.person(if f.author.is_empty() { &f.added_by } else { &f.author }),
+        signed: !f.sig.is_empty(),
+        mine: f.author == me,
+        delivered: f.delivered_to.len(),
+        recipients: d.map(|d| d.members.keys().filter(|m| **m != me && v.state.devices.contains_key(*m)).count()).unwrap_or(0),
+    }
 }
 
 #[derive(Serialize)]
@@ -155,6 +190,7 @@ async fn status(app: State<'_, App>) -> Res<Status> {
     let initialized = Vault::exists(&vault::default_home());
     let pairing_left = app.service.lock().await.as_ref().and_then(|s| s.pairing_left());
     let s = app.vault.lock().unwrap().clone();
+    let unread = s.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).unread_notices()).unwrap_or(0);
     let (device_name, device_id, queued, pending_devices) = match &s {
         Some(s) => {
             let g = s.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,10 +202,36 @@ async fn status(app: State<'_, App>) -> Res<Status> {
         None => (None, None, 0, 0),
     };
     let has_recovery = Vault::has_recovery(&vault::default_home());
-    Ok(Status { initialized, unlocked: s.is_some(), device_name, device_id, pairing_left, queued, pending_devices, has_recovery })
+    Ok(Status { initialized, unlocked: s.is_some(), device_name, device_id, pairing_left, queued, pending_devices, has_recovery, unread })
 }
 
-async fn start(app: &AppHandle, state: &App, v: Vault) -> Res<()> {
+/// What a desktop alert says. With "hide file names" on it names no file or person.
+fn alert_text(n: &Notice, p: &NoticePrefs) -> (String, String) {
+    if !p.hide_names {
+        return (n.title.clone(), n.detail.clone());
+    }
+    let t = match n.kind.as_str() {
+        "opened" => "A file of yours was opened",
+        "saved" => "Someone saved a copy of a file of yours",
+        "delivered" => "A file was delivered",
+        "changed" | "added" => "A shared file changed",
+        "expiring" => "A received file will be removed soon",
+        "pairing" => "A device wants to connect",
+        "refused" => "A device was refused",
+        _ => "movv",
+    };
+    (t.to_string(), "Open movv to see more".to_string())
+}
+
+async fn start(app: &AppHandle, state: &App, mut v: Vault) -> Res<()> {
+    let h = app.clone();
+    v.on_notice = Some(Box::new(move |n: &Notice, p: &NoticePrefs| {
+        let _ = h.emit("movv-notice", n.clone());
+        if p.desktop {
+            let (title, body) = alert_text(n, p);
+            let _ = h.notification().builder().title(title).body(body).show();
+        }
+    }));
     let s: Shared = Arc::new(Mutex::new(v));
     let h = app.clone();
     let notify: Notify = Arc::new(move |e: Event| {
@@ -432,17 +494,7 @@ fn dir(state: State<'_, App>, id: String, folder: Option<String>) -> Res<DirView
             .files
             .iter()
             .filter(|(_, f)| f.dir == id && f.folder == here)
-            .map(|(fid, f)| FileView {
-                id: fid.clone(),
-                name: f.name.clone(),
-                size: f.size,
-                added_by: if f.added_by == me { "You".into() } else { v.device_label(&f.added_by) },
-                added_at: f.added_at,
-                expires_at: f.expires_at,
-                version: f.version,
-                edited_at: f.edited_at,
-                folder: f.folder.clone(),
-            })
+            .map(|(fid, f)| file_view(v, fid, f))
             .collect();
         files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         let can_invite = v
@@ -467,6 +519,80 @@ fn dir(state: State<'_, App>, id: String, folder: Option<String>) -> Res<DirView
             can_invite,
         })
     })
+}
+
+#[derive(Serialize)]
+struct NoticeList {
+    unread: usize,
+    items: Vec<Notice>,
+}
+
+#[tauri::command]
+fn notices(state: State<'_, App>) -> Res<NoticeList> {
+    with(&state, |v| Ok(NoticeList { unread: v.unread_notices(), items: v.state.notices.iter().rev().cloned().collect() }))
+}
+
+#[tauri::command]
+fn mark_read(state: State<'_, App>, ids: Vec<u64>) -> Res<()> {
+    with(&state, |v| v.mark_read(&ids))
+}
+
+#[tauri::command]
+fn clear_notices(state: State<'_, App>) -> Res<()> {
+    with(&state, |v| v.clear_notices())
+}
+
+#[tauri::command]
+fn get_notice_prefs(state: State<'_, App>) -> Res<NoticePrefs> {
+    with(&state, |v| Ok(v.state.settings.notices.clone()))
+}
+
+#[tauri::command]
+fn set_notice_prefs(state: State<'_, App>, prefs: NoticePrefs) -> Res<()> {
+    with(&state, |v| v.set_notice_prefs(prefs))
+}
+
+/// Every file in the vault (newest first), or only temporary ones: the "All items" and "Received" views.
+#[tauri::command]
+fn all_files(state: State<'_, App>, temporary: bool) -> Res<Vec<FileView>> {
+    with(&state, |v| {
+        let mut out: Vec<FileView> =
+            v.state.files.iter().filter(|(_, f)| !temporary || f.expires_at.is_some()).map(|(id, f)| file_view(v, id, f)).collect();
+        out.sort_by(|a, b| b.edited_at.unwrap_or(b.added_at).cmp(&a.edited_at.unwrap_or(a.added_at)));
+        out.truncate(1000);
+        Ok(out)
+    })
+}
+
+/// The last audit entries that mention a file.
+#[tauri::command]
+fn file_activity(state: State<'_, App>, file: String) -> Res<Vec<AuditEntry>> {
+    with(&state, |v| {
+        let f = v.state.files.get(&file).ok_or_else(|| anyhow::anyhow!("That file no longer exists."))?;
+        let name = vault::join_folder(&f.folder, &f.name);
+        let dname = v.state.dirs.get(&f.dir).map(|d| d.name.clone()).unwrap_or_default();
+        // Entries name the file and its directory ("… .env in Engineering", "… from My vault to Secrets").
+        let mut out: Vec<AuditEntry> =
+            v.audit_entries()?.into_iter().filter(|e| e.details.contains(&name) && e.details.contains(&dname)).collect();
+        out.reverse();
+        out.truncate(6);
+        Ok(out)
+    })
+}
+
+/// Copy a secret value; it is cleared from the clipboard after 30 seconds if nothing else was copied since.
+#[tauri::command]
+fn copy_secret(app: AppHandle, text: String) -> Res<()> {
+    let text = Zeroizing::new(text);
+    app.clipboard().write_text(text.to_string()).map_err(err)?;
+    let h = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        if h.clipboard().read_text().ok().is_some_and(|now| *now == *text) {
+            let _ = h.clipboard().write_text(String::new());
+        }
+    });
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -600,6 +726,7 @@ fn read_text(state: State<'_, App>, file: String) -> Res<TextView> {
     with(&state, |v| {
         let f = v.state.files.get(&file).ok_or_else(|| anyhow::anyhow!("That file no longer exists."))?.clone();
         let content = v.read_text(&file)?;
+        v.send_receipt(&file, vault::ReceiptKind::Opened);
         let me = v.me();
         Ok(TextView {
             id: file.clone(),
@@ -753,6 +880,8 @@ async fn sync_now(state: State<'_, App>) -> Res<Vec<net::SyncReport>> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .manage(App::default())
         .setup(|app| {
@@ -778,7 +907,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            status, init, unlock, lock, recovery_begin, recovery_save, recovery_export, recovery_cancel, recover, targets, copy_item, home, dir, create_dir, add_files, add_folder, create_folder, export_file, get_settings, set_settings, create_text, read_text, save_text, keep_file, delete_file, share, unshare,
+            status, init, unlock, lock, recovery_begin, recovery_save, recovery_export, recovery_cancel, recover, targets, copy_item, notices, mark_read, clear_notices, get_notice_prefs, set_notice_prefs, all_files, file_activity, copy_secret, home, dir, create_dir, add_files, add_folder, create_folder, export_file, get_settings, set_settings, create_text, read_text, save_text, keep_file, delete_file, share, unshare,
             devices, untrust, open_pairing, close_pairing, pair_start, pair_code, pair_cancel, audit, sync_now
         ])
         .run(tauri::generate_context!())

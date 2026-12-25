@@ -85,6 +85,27 @@ any other device are refused before any data is read, and the refusal is logged.
 - 128 bits can't be guessed, so the phrase is safe from brute force. The risk is someone
   getting hold of it: whoever has the words or the file can open the vault.
 
+## Receipts and notifications
+
+- When a device opens a file someone else added (in the editor, a preview, `movv cat`) or saves a
+  decrypted copy, it sends a **receipt** to the device that added the file: file id, directory,
+  "opened" or "saved", time, and the reader's device id, **signed with the reader's Ed25519 key**.
+- It goes straight to that device if they're paired, otherwise to the directory owner, who passes
+  it on unchanged. The receiver checks the signature, that the reader is a member, and that the
+  sender is the reader or the owner. A relaying owner can't forge or alter a receipt.
+- Receipts travel over the same authenticated, encrypted connection as files. No server sees them.
+- At most one receipt per file and kind per hour, to avoid revealing every view.
+- **Receipts can be turned off** (Settings → Notifications). Then a device sends none and shows
+  none from others. A modified client could stay silent; receipts say what the other device reports.
+- Notifications are stored inside the encrypted vault state. Desktop alerts go to the operating
+  system's notification centre; "Hide file names in alerts" keeps names and people out of them.
+
+## Clipboard
+
+- Values copied from the variable list (and "Copy file") are cleared from the clipboard after
+  30 seconds, but only if the clipboard still holds that value, so nothing else you copied is lost.
+- Clipboard managers and other apps may still see a value while it's on the clipboard.
+
 ## Sharing rules
 
 - A shared directory has exactly one owner. Only the owner can add or remove members or

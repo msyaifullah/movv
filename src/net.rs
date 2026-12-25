@@ -30,7 +30,7 @@ use tokio::time::timeout;
 use tokio_util::io::SyncIoBridge;
 use zeroize::Zeroizing;
 
-use crate::vault::{Begin, DirKind, Incoming, Outgoing, Role, Vault, short};
+use crate::vault::{Begin, DirKind, Incoming, Outgoing, Receipt, Role, Vault, short};
 
 pub const ALPN_PAIR: &[u8] = b"movv/pair/1";
 pub const ALPN_XFER: &[u8] = b"movv/xfer/2";
@@ -194,6 +194,11 @@ impl PairHandler {
         }
 
         let code = new_code();
+        {
+            let mut v = lock(&self.vault);
+            v.notice("pairing", format!("{name} wants to connect"), "Pairing request · the code is on the Trusted devices screen".into(), None, None);
+            let _ = v.save();
+        }
         (self.notify)(Event::PairRequest {
             name: name.clone(),
             device_id: peer.to_string(),
@@ -339,6 +344,8 @@ enum Xfer {
     },
     /// A signed file version. The receiver answers with a `Reply` before any data is sent.
     File(Incoming),
+    /// A signed "opened" / "saved a copy" receipt for the file's author.
+    Receipt(Receipt),
 }
 
 /// The receiver's answer to a file offer.
@@ -419,6 +426,7 @@ impl XferHandler {
         if !lock(&self.vault).is_trusted(&peer) {
             let mut v = lock(&self.vault);
             v.audit("connection_refused", format!("untrusted device {}", short(&peer)))?;
+            v.notice("refused", "A device that isn't trusted tried to connect".into(), format!("Device {} was refused", short(&peer)), None, None);
             v.save()?;
             conn.close(1u32.into(), b"not trusted");
             return Ok(());
@@ -433,6 +441,7 @@ impl XferHandler {
                 Xfer::Invite { dir, name, owner, members, names } => {
                     lock(&self.vault).apply_invite_named(&peer, &dir, &name, &owner, members, names).map(|_| true)
                 }
+                Xfer::Receipt(r) => lock(&self.vault).receive_receipt(&peer, r).map(|_| true),
                 Xfer::File(inc) => {
                     if !self.active.lock().unwrap().insert(inc.file.clone()) {
                         write_msg(&mut send, &Reply::Busy).await?;
@@ -516,6 +525,10 @@ async fn send_item(v: &Shared, conn: &Connection, peer: &str, item: &Outgoing) -
             write_msg(&mut send, &m).await?;
             send.finish()?;
         }
+        Outgoing::Receipt { receipt, .. } => {
+            write_msg(&mut send, &Xfer::Receipt(receipt.clone())).await?;
+            send.finish()?;
+        }
         Outgoing::File { file, .. } => {
             let Some(inc) = lock(v).outgoing(file, peer) else { return Ok(Sent::Gone) };
             write_msg(&mut send, &Xfer::File(inc)).await?;
@@ -548,25 +561,56 @@ async fn sync_peer(v: &Shared, ep: &Endpoint, peer: &str) -> Result<usize> {
     let conn = timeout(Duration::from_secs(20), ep.connect(id, ALPN_XFER)).await.context("offline")??;
     let mut n = 0;
     loop {
-        let item = { lock(v).state.outbox.iter().find(|o| o.peer() == peer).cloned() };
+        // Files and directory updates first; receipts last.
+        let item = {
+            let g = lock(v);
+            let mine = || g.state.outbox.iter().filter(|o| o.peer() == peer);
+            mine().find(|o| !matches!(o, Outgoing::Receipt { .. })).or_else(|| mine().next()).cloned()
+        };
         let Some(item) = item else { break };
         // An error here (connection lost) leaves the item queued; the receiver keeps what
         // arrived so far and the next attempt resumes.
-        let outcome = send_item(v, &conn, peer, &item).await?;
+        let outcome = match send_item(v, &conn, peer, &item).await {
+            Ok(o) => o,
+            // A receipt that fails (for example, the other device runs an older movv) is dropped.
+            Err(_) if matches!(item, Outgoing::Receipt { .. }) => {
+                let mut g = lock(v);
+                g.state.outbox.retain(|o| o != &item);
+                g.save()?;
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         let mut g = lock(v);
         g.state.outbox.retain(|o| o != &item);
         let l = g.device_label(peer);
         let what = match &item {
             Outgoing::Invite { dir, .. } => format!("directory update for {}", g.state.dirs.get(dir).map(|d| d.name.clone()).unwrap_or_default()),
-            Outgoing::File { file, .. } => g.state.files.get(file).map(|f| crate::vault::join_folder(&f.folder, &f.name)).unwrap_or_default(),
+            Outgoing::File { file, .. } => g
+                .state
+                .files
+                .get(file)
+                .map(|f| format!("{} in {}", crate::vault::join_folder(&f.folder, &f.name), g.state.dirs.get(&f.dir).map(|d| d.name.as_str()).unwrap_or("?")))
+                .unwrap_or_default(),
+            Outgoing::Receipt { receipt, .. } => format!("receipt for {}", g.state.files.get(&receipt.file).map(|f| f.name.clone()).unwrap_or_default()),
         };
         match outcome {
+            Sent::Delivered if matches!(item, Outgoing::Receipt { .. }) => g.save()?,
             Sent::Delivered => {
                 n += 1;
+                if let Outgoing::File { file, .. } = &item {
+                    g.mark_delivered(file, peer);
+                }
                 g.audit("delivered", format!("{what} to {l}"))?;
             }
             Sent::Refused(err) => g.audit("delivery_refused", format!("{what} to {l}: {err}"))?,
-            Sent::Skipped | Sent::Gone => g.save()?,
+            Sent::Skipped => {
+                if let Outgoing::File { file, .. } = &item {
+                    g.mark_delivered(file, peer);
+                }
+                g.save()?
+            }
+            Sent::Gone => g.save()?,
         }
     }
     conn.close(0u32.into(), b"done");

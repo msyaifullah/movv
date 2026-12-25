@@ -25,6 +25,10 @@ Both use the same core.
   tray (Windows, Linux) so files keep arriving. Optional start at login.
 - **Write and edit files in the app**: `.env`, JSON, YAML, XML, Markdown, TOML, INI and code,
   edited in memory and saved encrypted. Every save is a new version that syncs to members.
+- **Secrets like a password manager**: a `.env` file shows as a list of variables, each hidden
+  until you reveal it, with a copy button. Copied values are cleared from the clipboard after 30 seconds.
+- **Notifications**: see when your files are delivered, opened or saved by others, when a shared
+  file changes, and when a device asks to connect, in the app and as desktop alerts.
 - **Temporary copies**: files you receive are deleted after 7 days unless you keep them.
 - **Audit history**: every action is recorded in a signed, hash-chained, encrypted log.
 
@@ -125,7 +129,7 @@ The old phrase keeps working until you press Continue on the new one.
 
 ### Pair with another device (once per device)
 
-![Incoming pairing request](docs/screenshots/pairing-request.png)
+![Trusted devices](docs/screenshots/devices.png)
 
 1. On **their** computer: **Trusted devices** → **Open pairing for 5 minutes**,
    and send you their device ID (shown on the same screen, with a copy button).
@@ -133,20 +137,21 @@ The old phrase keeps working until you press Continue on the new one.
 3. A 6-digit code appears on their screen. They read it to you.
 4. Type it on your computer and click **Confirm and connect**.
 
-![Enter the pairing code](docs/screenshots/enter-code.png)
-
 Both computers now trust each other and reconnect automatically from then on.
 
 ### Share files and folders
 
-![Folders and the New menu](docs/screenshots/folders.png)
+The window has three parts: your vaults on the left (**All items**, **Received**, your
+personal directories and your shared ones), the items in the middle, and details on the right.
 
-1. **Home** → **New directory** → name it, for example "Family". It's personal (on this
-   computer only) until you share it.
-2. In the directory: **Share** → choose a trusted device → **View only** or **Can edit**.
-3. **Add** → **Files…** or **A folder…** (keeps everything inside it, sub-folders included),
-   or **New** → **Folder** to organise. The path bar (Home › Family › Photos) takes you back up.
+1. Click **+** next to **Shared** in the sidebar → name it, for example "Family". It's personal
+   (on this computer only) until you share it.
+2. With the directory open: **Share directory** → choose a trusted device → **View only** or **Can edit**.
+3. **Add** → **Files…** or **A folder from this computer…** (keeps everything inside it), or
+   **New** → **Folder** to organise. Click a folder to open it; the path above the list takes you back up.
 4. Files are encrypted, then delivered to members as soon as their computer is online with movv running.
+5. Click a file to see its details: who added it, its signature check, which devices have it,
+   who it's shared with, and its recent activity.
 
 You only need to pair with the directory's owner. If two members haven't paired with each
 other, the owner's movv passes files between them. Each file carries its author's signature,
@@ -157,8 +162,8 @@ continue from where they stopped the next time the devices connect.
 
 ![Share a folder from My vault](docs/screenshots/share-from-vault.png)
 
-**My vault** always stays on this computer. To share something in it, click the share
-button (paper plane) on a file or folder, or **Share folder** at the top while inside a folder:
+**My vault** always stays on this computer. To share something in it, select a file and click
+**Share**, or open a folder and click **Share folder**:
 
 - **A new shared directory**: name it and tick who gets it. movv creates the directory,
   copies the file or folder into it and sends it to those devices.
@@ -169,19 +174,39 @@ movv makes a separate encrypted copy (new key) without ever writing it unencrypt
 Editing one copy doesn't change the other. The same button works in any directory, for
 example to save a shared file into My vault.
 
-Files you receive are marked **Temporary · 7 days left**. Click the pin icon to keep one,
-or the download icon to save a decrypted copy outside the vault.
+Files you receive are marked **Temporary · 7 days left** and listed under **Received**. Select one
+and choose **⋯ → Keep** to hold on to it, or **Save a copy** for a decrypted copy outside the vault.
+
+### Notifications
+
+![Notifications](docs/screenshots/notifications.png)
+
+The bell at the top of the sidebar shows how many notifications you haven't read. You're told when:
+
+- a file you added is **delivered** to every device you share it with,
+- someone **opens** a file you added, or **saves a decrypted copy** of it,
+- someone adds a file or saves a new version in a shared directory,
+- a received file is about to be removed (two days before),
+- a device asks to connect, or a device you don't trust is refused.
+
+Click one to go to the file (or to Trusted devices for pairing). Desktop alerts appear even while
+movv runs in the menu bar or tray. **Settings → Notifications** chooses what you're told about,
+can hide file names in alerts (so they never show on a lock screen), and controls **receipts**:
+when you open or save someone's file, their movv is told. Receipts are signed, encrypted and go
+only to the person who added the file, through the same trusted connection as files. Turn them
+off and you won't send any, or see other people's.
 
 ### Write and edit files (env variables, config, notes, code)
 
-![New file](docs/screenshots/new-file.png)
-
-1. In a directory: **New file** → pick a type (**Environment variables**, JSON, YAML, XML,
+1. In a directory: **New** → **File** → pick a type (**Environment variables**, JSON, YAML, XML,
    Markdown, TOML, INI, or plain text / code) → **Create and edit**.
 2. Type in the editor and press **⌘S** (Mac) or **Ctrl+S** (Windows, Linux) to save.
-3. Text files already in a directory open with the pencil icon or by clicking their name.
+3. Select a text file to see a preview, and click **Edit** (or **Open** if you can only view).
 
-![Editor](docs/screenshots/editor.png)
+![A .env file as variables](docs/screenshots/secrets.png)
+
+- **`.env` files as secrets**: selecting one lists its variables with values hidden. Reveal one
+  with the eye, or copy it; copied values are cleared from the clipboard after 30 seconds.
 
 - **Encrypted all the way**: the text is decrypted only in the app's memory and encrypted again
   when you save. It is never written to disk unencrypted.
@@ -194,9 +219,9 @@ or the download icon to save a decrypted copy outside the vault.
   won't overwrite their change. Open the latest version, then apply your edit again.
 - **View-only members** can read files but not change them.
 
-### Audit history
+### Activity (audit history)
 
-![Audit history](docs/screenshots/audit.png)
+![Activity](docs/screenshots/audit.png)
 
 Every pairing, share, file and refused connection is listed. The log is checked each
 time you open it; **Verified** means nothing was changed or deleted.
@@ -205,7 +230,7 @@ time you open it; **Verified** means nothing was changed or deleted.
 
 ![Settings](docs/screenshots/settings.png)
 
-- **Lock now** locks the vault. It also locks itself after a period without activity
+- The lock button at the bottom of the sidebar locks the vault. It also locks itself after a period without activity
   (15 minutes by default; choose 5 minutes to 4 hours, or never, in **Settings**).
   While locked, nothing can be read and movv can't receive files.
 - Closing the window keeps movv running in the **menu bar** (Mac) or **system tray**
@@ -244,6 +269,7 @@ movv write Team .env < .env           # create or update a text file from a file
 movv cat Team .env                    # print it without saving a decrypted copy
 movv keep Family trip.zip
 movv audit
+movv notifications                    # files opened, saved, delivered, changed …
 movv devices
 movv untrust "Priya's laptop"
 ```
@@ -277,7 +303,8 @@ tests/e2e-relay.sh             # three devices: owner relay, folders, interrupte
 
 In 0.1: encrypted vault with a 12-word recovery phrase, 6-digit pairing, personal and shared
 directories with folders, sharing from My vault, owner relay with signed files, resumable
-transfers, in-app text editor, menu bar / tray mode, signed-installer support, audit history.
+transfers, in-app text editor, menu bar / tray mode, signed-installer support, audit history,
+three-pane design, `.env` secrets view with clipboard clearing, notifications with signed receipts.
 
 1. Keychain / Windows Credential Manager option for unlocking
 2. Move and rename files and folders, synced to members

@@ -14,6 +14,7 @@ function h(tag, attrs, ...kids) {
     if (k === 'class') el.className = v;
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (k === 'value') el.value = v;
+    else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v); // CSSOM: allowed by the strict CSP
     else el.setAttribute(k, v === true ? '' : v);
   }
   for (const kid of kids.flat()) {
@@ -44,6 +45,17 @@ const ICONS = {
   eyeoff: '<path d="M3 3l18 18"/><path d="M10.6 5.1A10 10 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-3.2 3.9M6.6 6.6A17 17 0 0 0 2 12s4 7 10 7a9.7 9.7 0 0 0 4.4-1"/>',
   filetext: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/>',
   trash: '<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
+  bell: '<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/>',
+  activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  inbox: '<path d="M3 13l3-8h12l3 8v6H3z"/><path d="M3 13h5l1 2h6l1-2h5"/>',
+  more: '<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>',
+  check: '<path d="M5 12l5 5L20 7"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/>',
+  image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 17l-5-5-9 8"/>',
+  play: '<path d="M8 5v14l11-7z"/>',
+  sync: '<path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/>',
 };
 function icon(name, cls) {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -88,10 +100,12 @@ function joinPath(a, b) { return !a ? b : !b ? a : `${a}/${b}`; }
 function folderName(p) { return p.includes('/') ? p.slice(p.lastIndexOf('/') + 1) : p; }
 
 // A small dropdown menu under a button. items: [{ label, icon, onclick }]
-function menuButton(label, ic, items, primary) {
+function menuButton(label, ic, items, primary, up, ariaLabel) {
   const wrap = h('div', { class: 'menuwrap' });
-  const list = h('div', { class: 'menu', role: 'menu', hidden: true });
-  const btn = h('button', { class: 'btn' + (primary ? ' primary' : ''), 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, icon(ic, 'sm'), label, icon('down', 'sm'));
+  const list = h('div', { class: 'menu' + (up ? ' up' : '') + (label ? '' : ' right'), role: 'menu', hidden: true });
+  const btn = label
+    ? h('button', { class: 'btn' + (primary ? ' primary' : ''), 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, icon(ic, 'sm'), label, icon(up ? 'down' : 'down', 'sm'))
+    : h('button', { class: 'btn icon', 'aria-haspopup': 'menu', 'aria-expanded': 'false', 'aria-label': ariaLabel || 'More', title: ariaLabel || 'More' }, icon(ic, 'sm'));
   const close = () => { list.hidden = true; btn.setAttribute('aria-expanded', 'false'); document.removeEventListener('mousedown', outside); };
   const outside = (e) => { if (!wrap.contains(e.target)) close(); };
   btn.addEventListener('click', () => {
@@ -268,7 +282,7 @@ function renderSetup() {
     }
     catch (x) { err.textContent = String(x); btn.disabled = false; btn.textContent = 'Create vault'; }
   } },
-    h('div', { class: 'logo' }, h('div', { class: 'mark' }, icon('lock')), 'movv'),
+    logoEl(),
     h('h1', {}, 'Set up this computer'),
     h('p', {}, 'movv keeps your files encrypted on this computer and shares them only with devices you approve.'),
     h('div', { class: 'field' }, h('label', { class: 'lbl', for: 'dev-name' }, 'Device name'), name, h('div', { class: 'hint' }, 'Other devices see this name.')),
@@ -290,19 +304,19 @@ function renderUnlock(message) {
     try { await invoke('unlock', { password: pw.value }); pw.value = ''; await refreshStatus(); S.route = { view: 'home' }; S.back = []; S.fwd = []; render(); }
     catch (x) { err.textContent = String(x); btn.disabled = false; btn.textContent = 'Unlock'; pw.select(); }
   } },
-    h('div', { class: 'logo' }, h('div', { class: 'mark' }, icon('lock')), 'movv'),
-    h('h1', {}, 'Unlock your vault'),
-    h('p', {}, 'Your files and trusted devices are encrypted with your password.'),
+    logoEl(),
+    h('h1', {}, 'Welcome back'),
+    h('p', {}, 'Your vault is locked. Your files and trusted devices are encrypted with your password.'),
     h('div', { class: 'field' }, h('label', { class: 'lbl', for: 'unlock-pw' }, 'Password'), pw), err, btn,
     S.status && S.status.has_recovery ? h('button', { class: 'linkbtn', type: 'button', onclick: () => renderRecover() }, 'Forgot your password? Use your recovery phrase')
       : h('div', { class: 'hint center' }, 'This vault has no recovery phrase, so a forgotten password can’t be reset.'));
   S.takeover = false;
-  mount($app, h('div', { class: 'auth' }, form));
+  mount($app, h('div', { class: 'auth' }, form, h('div', { class: 'authfoot' }, icon('shield', 'sm'), 'End-to-end encrypted. Nothing leaves this computer unencrypted.')));
   pw.focus();
 }
 
 // ---------- recovery phrase ----------
-function logoEl() { return h('div', { class: 'logo' }, h('div', { class: 'mark' }, icon('lock')), 'movv'); }
+function logoEl() { return h('div', { class: 'logo' }, emblem('md'), h('div', {}, h('div', { class: 'lname' }, 'movv'), h('div', { class: 'ltag' }, 'Private file vault'))); }
 function pickPositions() {
   const p = new Set(); const a = new Uint32Array(1);
   while (p.size < 3) { crypto.getRandomValues(a); p.add(a[0] % 12); }
@@ -411,43 +425,125 @@ function renderRecover() {
   boxes[0].focus();
 }
 async function lockNow(msg) {
-  closeModal(); S.takeover = false; S.incoming = null; S.dirty = false; S.editor = null;
+  closeModal(); S.takeover = false; if (S.panel) toggleNotices(false); S.incoming = null; S.dirty = false; S.editor = null;
   try { await invoke('lock'); } catch (e) { /* already locked */ }
   renderUnlock(msg);
 }
 
-// ---------- shell ----------
-function shell(crumbs, actions, body) {
+// ---------- layout: sidebar, notification panel, page shells ----------
+function hashOf(s) { let x = 0; for (const c of String(s)) x = (x * 31 + c.charCodeAt(0)) >>> 0; return x; }
+const DOTS = ['#38BDF8', '#A78BFA', '#FB923C', '#F472B6', '#4ADE80', '#FACC15', '#2DD4BF', '#F87171'];
+function dotColor(id) { return DOTS[hashOf(id) % DOTS.length]; }
+const AVATARS = ['#1E5B45', '#5B21B6', '#9D174D', '#1E40AF', '#9A3412', '#475569', '#0E7490', '#854D0E'];
+function initials(name) {
+  const p = String(name || '?').replace(/[^\p{L}\p{N} ]/gu, ' ').trim().split(/\s+/).filter(Boolean);
+  return ((p[0] || '?')[0] + (p[1] ? p[1][0] : '')).toUpperCase();
+}
+function avatar(name, cls) {
+  const el = h('span', { class: 'av' + (cls ? ' ' + cls : ''), 'aria-hidden': 'true' }, initials(name));
+  el.style.background = name === 'You' ? '#1E5B45' : AVATARS[hashOf(name) % AVATARS.length];
+  return el;
+}
+function dirDot(id) { const s = h('span', { class: 'dot2', 'aria-hidden': 'true' }); s.style.background = dotColor(id); return h('span', { class: 'dotwrap' }, s); }
+
+const TILE = {
+  folder: ['#E0F2FE', '#0369A1', 'folder'], pdf: ['#FEE2E2', '#B91C1C', 'PDF'], env: ['#EDE9FE', '#6D28D9', 'ENV'],
+  key: ['#EDE9FE', '#6D28D9', 'key'], img: ['#FEF3C7', '#92400E', 'image'], md: ['#E2E8F0', '#334155', 'MD'],
+  yaml: ['#DCFCE7', '#166534', 'YML'], json: ['#FFEDD5', '#9A3412', '{ }'], xml: ['#FFEDD5', '#9A3412', 'XML'],
+  code: ['#E0E7FF', '#3730A3', '</>'], txt: ['#E2E8F0', '#334155', 'TXT'], ini: ['#E2E8F0', '#334155', 'CFG'],
+  toml: ['#E2E8F0', '#334155', 'TOML'], zip: ['#F1F5F9', '#334155', 'ZIP'], media: ['#FCE7F3', '#9D174D', 'play'],
+  doc: ['#DBEAFE', '#1E40AF', 'DOC'], sheet: ['#DCFCE7', '#166534', 'XLS'], file: ['#F1F5F9', '#475569', 'file'],
+};
+const SECRET_EXT = new Set(['pem', 'key', 'p12', 'pfx', 'jks', 'keystore', 'kdbx', 'asc', 'gpg', 'ovpn']);
+function extOf(n) { n = n.toLowerCase(); return n.includes('.') ? n.slice(n.lastIndexOf('.') + 1) : ''; }
+function tileKind(name) {
+  const e = extOf(name); const f = formatOf(name);
+  if (f === 'env') return 'env';
+  if (SECRET_EXT.has(e)) return 'key';
+  if (e === 'pdf') return 'pdf';
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'bmp', 'tiff', 'svg'].includes(e)) return 'img';
+  if (['mp4', 'mov', 'mkv', 'avi', 'mp3', 'wav', 'm4a', 'flac'].includes(e)) return 'media';
+  if (['zip', 'tar', 'gz', 'tgz', '7z', 'rar', 'dmg', 'iso'].includes(e)) return 'zip';
+  if (['doc', 'docx', 'pages', 'odt', 'rtf'].includes(e)) return 'doc';
+  if (['xls', 'xlsx', 'numbers', 'ods', 'csv'].includes(e)) return 'sheet';
+  if (f === 'md') return 'md'; if (f === 'yaml') return 'yaml'; if (f === 'json') return 'json'; if (f === 'xml') return 'xml';
+  if (f === 'ini') return 'ini'; if (f === 'toml') return 'toml';
+  if (f === 'txt') return ['txt', 'log', ''].includes(e) ? 'txt' : 'code';
+  return 'file';
+}
+function isSecret(name) {
+  const n = name.toLowerCase();
+  return tileKind(name) === 'env' || tileKind(name) === 'key' || /secret|password|passwd|token|credential/.test(n);
+}
+function tile(kind, size) {
+  const [bg, ink, what] = TILE[kind] || TILE.file;
+  const el = h('span', { class: 'tile' + (size ? ' ' + size : ''), 'aria-hidden': 'true' }, ICONS[what] ? icon(what) : h('span', { class: 'tl' }, what));
+  el.style.background = bg; el.style.color = ink;
+  return el;
+}
+function emblem(cls) {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('viewBox', '0 0 56 56'); s.setAttribute('class', 'emblem' + (cls ? ' ' + cls : '')); s.setAttribute('aria-hidden', 'true');
+  s.innerHTML = '<circle cx="28" cy="28" r="27" class="e1"/><circle cx="28" cy="28" r="20" class="e2"/><circle cx="28" cy="28" r="13" class="e3"/>' +
+    '<rect x="23.5" y="27" width="9" height="7.5" rx="1.6" class="e4"/><path d="M25.5 27v-2.2a2.5 2.5 0 0 1 5 0V27" class="e4"/>'; // static markup only
+  return s;
+}
+
+let SIDE = { dirs: [] };
+async function loadSide() { SIDE.dirs = await invoke('home'); return SIDE; }
+function mainDirId() { const m = SIDE.dirs.find((d) => d.is_main); return m ? m.id : (SIDE.dirs[0] || {}).id; }
+function curDirId() { const r = S.route; return r.view === 'dir' ? r.id : r.view === 'edit' ? r.dir : null; }
+
+function sidebar() {
   const st = S.status || {};
-  const v = S.route.view;
-  const navBtn = (view, ic, label, badge) => h('button', { class: v === view || (view === 'home' && v === 'dir') ? 'active' : '', 'aria-current': v === view ? 'page' : null, onclick: () => go({ view }) },
-    icon(ic), label, badge ? h('span', { class: 'badge', 'aria-label': `${badge} waiting` }, badge) : null);
-  const side = h('nav', { class: 'side', 'aria-label': 'Main' },
-    h('div', { class: 'logo' }, h('div', { class: 'mark' }, icon('lock')), 'movv'),
-    h('div', { class: 'nav' },
-      h('button', { class: v === 'home' || v === 'dir' || v === 'edit' ? 'active' : '', onclick: () => go({ view: 'home' }) }, icon('home'), 'Home'),
-      navBtn('devices', 'shield', 'Trusted devices', S.incoming ? 1 : 0),
-      navBtn('audit', 'clock', 'Audit history'),
-      navBtn('settings', 'gear', 'Settings')),
-    h('div', { class: 'vault-card' },
-      h('div', { class: 'row okline' }, h('span', { class: 'dot' }), 'Vault unlocked'),
-      h('div', { class: 'hint' }, st.device_name || ''),
-      h('div', { class: 'idline', title: st.device_id || '' }, st.device_id ? shortId(st.device_id) : ''),
-      h('div', { class: 'hint' }, lockMinutes ? `Locks after ${lockMinutes >= 60 ? lockMinutes / 60 + ' h' : lockMinutes + ' min'} idle` : 'Auto-lock is off'),
-      h('button', { class: 'btn', onclick: () => lockNow() }, icon('lock', 'sm'), 'Lock now')));
+  const v = S.route.view; const cur = curDirId();
+  const nav = (on, ic, label, n, onclick, extra) => h('button', { class: 'nav' + (on ? ' on' : ''), 'aria-current': on ? 'page' : null, onclick },
+    ic, h('span', { class: 'nl' }, label), n ? h('span', { class: 'n' }, String(n)) : null, extra || null);
+  const personal = SIDE.dirs.filter((d) => d.personal).sort((a, b) => (b.is_main - a.is_main) || a.name.localeCompare(b.name));
+  const shared = SIDE.dirs.filter((d) => !d.personal).sort((a, b) => a.name.localeCompare(b.name));
+  const all = SIDE.dirs.reduce((a, d) => a + d.items, 0);
+  const temp = SIDE.dirs.reduce((a, d) => a + d.temporary, 0);
+  const unread = st.unread || 0;
+  const bell = h('button', { class: 'bell' + (S.panel ? ' on' : ''), id: 'bell', 'aria-label': unread ? `Notifications, ${unread} unread` : 'Notifications', 'aria-expanded': S.panel ? 'true' : 'false', onclick: () => toggleNotices() },
+    icon('bell'), unread ? h('span', { class: 'bb' }, unread > 99 ? '99+' : String(unread)) : null);
+  return h('nav', { class: 'side', 'aria-label': 'Vaults' },
+    h('div', { class: 'brand' }, emblem('sm'), h('span', { class: 'bname' }, 'movv'), bell),
+    h('div', { class: 'grp' },
+      nav(v === 'all', icon('grid'), 'All items', all, () => go({ view: 'all' })),
+      nav(v === 'received', icon('inbox'), 'Received', temp, () => go({ view: 'received' }))),
+    h('div', { class: 'grp' }, h('div', { class: 'sec' }, 'Personal'),
+      personal.map((d) => nav(cur === d.id, icon(d.is_main ? 'lock' : 'folder'), d.name, d.items, () => go({ view: 'dir', id: d.id })))),
+    h('div', { class: 'grp grow' }, h('div', { class: 'sec' }, 'Shared', h('button', { class: 'secbtn', 'aria-label': 'New directory', title: 'New directory', onclick: newDirModal }, icon('plus', 'sm'))),
+      shared.length ? shared.map((d) => nav(cur === d.id, dirDot(d.id), d.name, d.items, () => go({ view: 'dir', id: d.id })))
+        : h('div', { class: 'sidehint' }, 'Nothing shared yet. Share a file or folder from My vault, or create a directory.')),
+    h('div', { class: 'grp' },
+      nav(v === 'devices', icon('shield'), 'Trusted devices', '', () => go({ view: 'devices' }), S.incoming ? h('span', { class: 'badge' }, '1') : null),
+      nav(v === 'audit', icon('activity'), 'Activity', '', () => go({ view: 'audit' })),
+      nav(v === 'settings', icon('gear'), 'Settings', '', () => go({ view: 'settings' }))),
+    h('div', { class: 'me' }, avatar(st.device_name || '?', 'md'),
+      h('div', { class: 'mi' }, h('div', { class: 'mn', title: st.device_name || '' }, st.device_name || ''),
+        h('div', { class: 'ms' }, st.queued
+          ? h('button', { class: 'linkish', title: `${st.queued} item(s) waiting for ${st.pending_devices} device(s)`, onclick: (e) => sendNow(e.currentTarget) }, icon('sync', 'xs'), `Send ${st.queued} waiting`)
+          : [h('span', { class: 'okdot' }), 'Unlocked'])),
+      h('button', { class: 'lockbtn', 'aria-label': 'Lock vault', title: lockMinutes ? `Lock now (locks by itself after ${lockMinutes >= 60 ? lockMinutes / 60 + ' h' : lockMinutes + ' min'} idle)` : 'Lock now', onclick: () => lockNow() }, icon('lock', 'sm'))));
+}
+
+// A page with a top bar (title / path and actions), used by editor, devices, activity and settings.
+function shell(crumbs, actions, body) {
   const top = h('div', { class: 'topbar' },
     h('div', { class: 'navarrows' },
       h('button', { class: 'iconbtn', 'aria-label': 'Back', disabled: !S.back.length, onclick: goBack }, icon('left')),
       h('button', { class: 'iconbtn', 'aria-label': 'Forward', disabled: !S.fwd.length, onclick: goFwd }, icon('right'))),
     h('nav', { class: 'crumbs', 'aria-label': 'Path' }, crumbs),
     h('div', { class: 'top-actions' }, actions));
-  return h('div', { class: 'shell' }, side, h('main', { class: 'main' }, top, h('div', { class: 'content' }, body)));
+  return h('div', { class: 'app' }, sidebar(), h('main', { class: 'main' }, top, h('div', { class: 'content' }, body)));
 }
-function crumbHome(isHere) {
-  return isHere ? h('span', { class: 'here', 'aria-current': 'page' }, 'Home') : h('button', { onclick: () => go({ view: 'home' }) }, icon('home', 'sm'), 'Home');
-}
-function searchBox(label, onInput) {
-  return h('input', { class: 'input', type: 'search', placeholder: label, 'aria-label': label, value: S.search, oninput: (e) => { S.search = e.target.value; onInput(); } });
+// The three-pane vault layout: sidebar, item list, details.
+function shell3(list, detail) { return h('div', { class: 'app' }, sidebar(), list, detail); }
+function crumbHome() { return h('button', { onclick: () => go({ view: 'dir', id: mainDirId() }) }, icon('lock', 'sm'), 'My vault'); }
+function searchBox(label, onInput, id) {
+  return h('label', { class: 'search' }, icon('search', 'sm'), h('span', { class: 'sr-only' }, label),
+    h('input', { id: id || 'list-search', type: 'search', placeholder: label, value: S.search, autocomplete: 'off', spellcheck: 'false', oninput: (e) => { S.search = e.target.value; onInput(); } }));
 }
 
 async function render() {
@@ -456,27 +552,105 @@ async function render() {
   try {
     await refreshStatus();
     if (!S.status.unlocked) return renderUnlock();
+    await loadSide();
+    if (S.route.view === 'home' || (S.route.view === 'dir' && !S.route.id)) S.route = { view: 'dir', id: mainDirId() };
     let node;
     switch (S.route.view) {
-      case 'dir': node = await viewDir(S.route.id, S.route.folder || ''); break;
+      case 'dir': node = await viewDir(S.route.id, S.route.folder || '', S.route.sel); break;
+      case 'all': node = await viewAll(false); break;
+      case 'received': node = await viewAll(true); break;
       case 'settings': node = await viewSettings(); break;
       case 'devices': node = await viewDevices(); break;
       case 'audit': node = await viewAudit(); break;
       case 'edit': node = await viewEdit(S.route.id); break;
-      default: node = await viewHome();
+      default: node = await viewDir(mainDirId(), '', null);
     }
     if (token !== renderToken) return;
     const active = document.activeElement && document.activeElement.id;
     mount($app, node);
+    if (S.panel) drawNotices();
     if (active) { const el = document.getElementById(active); if (el) { el.focus(); if (el.setSelectionRange && el.type === 'search') el.setSelectionRange(el.value.length, el.value.length); } }
   } catch (e) {
     if (String(e).includes('locked')) return renderUnlock();
-    if (S.route.view === 'dir') { toast(String(e), true); return go({ view: 'home' }, true); }
+    if (S.route.view === 'dir' || S.route.view === 'edit') { toast(cap(String(e)), true); S.route = { view: 'dir', id: mainDirId() }; return render(); }
     fail(e);
   }
 }
 
-// ---------- home ----------
+// ---------- notifications ----------
+const NOTE_LOOK = {
+  opened: ['eye', '#E9F2ED', '#1E5B45'], saved: ['download', '#FEF3C7', '#92400E'], delivered: ['check', '#DCFCE7', '#166534'],
+  changed: ['edit', '#EDE9FE', '#6D28D9'], added: ['plus', '#E0F2FE', '#0369A1'], expiring: ['clock', '#F1F4F8', '#334155'],
+  pairing: ['shield', '#FFEDD5', '#9A3412'], refused: ['alert', '#FEE2E2', '#991B1B'],
+};
+const NOTE_TABS = { all: null, unread: 'unread', files: ['opened', 'saved', 'delivered', 'changed', 'added', 'expiring'], devices: ['pairing', 'refused'] };
+let noteTab = 'all';
+function toggleNotices(force) {
+  S.panel = force === undefined ? !S.panel : force;
+  const b = document.getElementById('bell'); if (b) { b.classList.toggle('on', S.panel); b.setAttribute('aria-expanded', S.panel ? 'true' : 'false'); }
+  if (S.panel) drawNotices(); else document.getElementById('panel-root').replaceChildren();
+}
+function dayLabel(t) {
+  const d = new Date(t * 1000), now = new Date(); const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (d.toDateString() === now.toDateString()) return 'Today';
+  if (d.toDateString() === y.toDateString()) return 'Yesterday';
+  return d.toLocaleDateString([], { day: 'numeric', month: 'long' });
+}
+async function drawNotices() {
+  const root = document.getElementById('panel-root');
+  let data;
+  try { data = await invoke('notices'); } catch (e) { return; }
+  if (!S.panel) return;
+  const pick = NOTE_TABS[noteTab];
+  const items = data.items.filter((n) => !pick || (pick === 'unread' ? !n.read : pick.includes(n.kind)));
+  const tabs = [['all', 'All'], ['unread', `Unread${data.unread ? ' ' + data.unread : ''}`], ['files', 'Files'], ['devices', 'Devices']]
+    .map(([k, l]) => h('button', { class: 'chip' + (noteTab === k ? ' on' : ''), 'aria-pressed': noteTab === k ? 'true' : 'false', onclick: () => { noteTab = k; drawNotices(); } }, l));
+  const open = async (n) => {
+    if (!n.read) { try { await invoke('mark_read', { ids: [n.id] }); } catch (e) { /* ignore */ } }
+    toggleNotices(false);
+    if (n.kind === 'pairing' || n.kind === 'refused') return go({ view: 'devices' });
+    if (n.dir) { const f = n.file; return go({ view: 'dir', id: n.dir, folder: '', sel: f ? { t: 'file', id: f } : null }); }
+    render();
+  };
+  const action = (n) => {
+    if (n.kind === 'pairing') return h('button', { class: 'btn xs primary', onclick: (e) => { e.stopPropagation(); open(n); } }, 'Show code');
+    if (n.kind === 'expiring' && n.file) return h('button', { class: 'btn xs', onclick: async (e) => { e.stopPropagation(); try { await invoke('keep_file', { file: n.file }); await invoke('mark_read', { ids: [n.id] }); toast('Kept. It won’t be removed.'); } catch (x) { fail(x); } drawNotices(); render(); } }, 'Keep file');
+    if ((n.kind === 'changed' || n.kind === 'added') && n.file) return h('button', { class: 'btn xs', onclick: (e) => { e.stopPropagation(); open(n); } }, 'Show');
+    return null;
+  };
+  let last = '';
+  const rows = [];
+  for (const n of items) {
+    const day = dayLabel(n.at);
+    if (day !== last) { rows.push(h('div', { class: 'nday' }, day)); last = day; }
+    const [ic, bg, ink] = NOTE_LOOK[n.kind] || ['bell', '#F1F4F8', '#334155'];
+    const ico = h('span', { class: 'nic', 'aria-hidden': 'true' }, icon(ic, 'sm')); ico.style.background = bg; ico.style.color = ink;
+    const a = action(n);
+    rows.push(h('div', { class: 'nitem' + (n.read ? '' : ' unread') },
+      ico,
+      h('button', { class: 'nbody', onclick: () => open(n) },
+        h('span', { class: 'nt' }, n.title), h('span', { class: 'nd' }, n.detail, ' · ', ago(n.at))),
+      a ? h('div', { class: 'nact' }, a) : null,
+      n.read ? null : h('span', { class: 'ndot', 'aria-label': 'Unread' })));
+  }
+  const close = (e) => { if (!panel.contains(e.target) && !(document.getElementById('bell') || {}).contains?.(e.target)) { document.removeEventListener('mousedown', close); toggleNotices(false); } };
+  const panel = h('div', { class: 'npanel', role: 'dialog', 'aria-label': 'Notifications' },
+    h('div', { class: 'nhead' },
+      h('div', { class: 'row' }, h('h2', {}, 'Notifications'),
+        h('button', { class: 'linkbtn sm', disabled: !data.unread, onclick: async () => { await invoke('mark_read', { ids: [] }); drawNotices(); render(); } }, 'Mark all as read'),
+        h('button', { class: 'iconbtn', 'aria-label': 'Notification settings', title: 'Notification settings', onclick: () => { toggleNotices(false); go({ view: 'settings', tab: 'notifications' }); } }, icon('gear', 'sm')),
+        h('button', { class: 'iconbtn', 'aria-label': 'Close', onclick: () => toggleNotices(false) }, icon('x', 'sm'))),
+      h('div', { class: 'row wrap' }, tabs)),
+    h('div', { class: 'nlist' }, rows.length ? rows : h('div', { class: 'nempty' }, icon('bell'), noteTab === 'unread' ? 'You’re all caught up.' : 'No notifications yet. You’ll see here when your files are delivered, opened or saved, and when devices ask to connect.')),
+    data.items.length ? h('div', { class: 'nfoot' }, h('button', { class: 'linkbtn sm', onclick: async () => { if (await confirmModal({ title: 'Clear all notifications?', body: 'They are removed from this list. Your audit history keeps its own record.', ok: 'Clear all' })) { await invoke('clear_notices'); drawNotices(); render(); } } }, 'Clear all')) : null);
+  root.replaceChildren(panel);
+  document.removeEventListener('mousedown', S.panelClose || (() => {}));
+  S.panelClose = close;
+  setTimeout(() => document.addEventListener('mousedown', close), 0);
+  panel.addEventListener('keydown', (e) => { if (e.key === 'Escape') { toggleNotices(false); const b = document.getElementById('bell'); b && b.focus(); } });
+}
+
+// ---------- directories ----------
 function newDirModal() {
   const name = h('input', { class: 'input', id: 'nd-name', maxlength: '120', placeholder: 'e.g. Family' });
   const err = h('div', { class: 'error' });
@@ -501,35 +675,6 @@ async function sendNow(btn) {
     toast(sent ? `Delivered ${sent} item(s).` + (waiting.length ? ` Still waiting for ${waiting.join(', ')}.` : '') : `Nothing delivered. ${waiting.length ? waiting.join(', ') + ' not reachable right now.' : ''}`);
   } catch (e) { fail(e); }
   render();
-}
-async function viewHome() {
-  const dirs = await invoke('home');
-  const q = S.search.trim().toLowerCase();
-  const match = (d) => !q || d.name.toLowerCase().includes(q) || d.members.some((m) => m.toLowerCase().includes(q));
-  const personal = dirs.filter((d) => d.personal && match(d));
-  const shared = dirs.filter((d) => !d.personal && match(d));
-  const temp = dirs.reduce((a, d) => a + d.temporary, 0);
-  const st = S.status;
-  const body = [
-    h('div', { class: 'banner' }, icon('lock'), 'Everything here is stored encrypted on this computer. Shared directories sync only with the trusted devices you add.'),
-    !st.has_recovery ? h('div', { class: 'banner alert' }, icon('alert'), 'No recovery phrase yet. If you forget your password, your files can’t be recovered.',
-      h('button', { class: 'btn small', onclick: recoveryStartModal }, 'Set up now')) : null,
-    st.queued ? h('div', { class: 'banner alert' }, icon('send'), `${st.queued} item(s) waiting for ${st.pending_devices} device(s) to come online.`,
-      h('button', { class: 'btn small', onclick: (e) => sendNow(e.currentTarget) }, 'Send now')) : null,
-    h('section', { 'aria-label': 'Personal' }, h('h2', { class: 'section' }, 'Personal · only you'),
-      h('div', { class: 'cards' }, personal.map((d) => h('button', { class: 'card', onclick: () => go({ view: 'dir', id: d.id }) },
-        h('div', { class: 'ic' }, icon('lock', 'lg')), h('div', {}, h('div', { class: 't' }, d.name), h('div', { class: 'd' }, `${d.items} items · ${d.is_main ? 'never shared' : 'not shared yet'}`)))),
-        temp ? h('div', { class: 'card' }, h('div', { class: 'ic' }, icon('clock', 'lg')), h('div', {}, h('div', { class: 't' }, 'Temporary copies'), h('div', { class: 'd' }, `${temp} received file(s) clear after 7 days unless you keep them`))) : null)),
-    h('section', { 'aria-label': 'Shared directories' }, h('h2', { class: 'section' }, 'Shared directories'),
-      shared.length ? h('table', { class: 't' },
-        h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Name'), h('th', { scope: 'col' }, 'Shared with'), h('th', { scope: 'col' }, 'Items'), h('th', { scope: 'col' }, 'Your role'), h('th', { scope: 'col' }, 'Last activity'))),
-        h('tbody', {}, shared.map((d) => h('tr', { class: 'click', tabindex: '0', onclick: () => go({ view: 'dir', id: d.id }), onkeydown: (e) => { if (e.key === 'Enter') go({ view: 'dir', id: d.id }); } },
-          h('th', { scope: 'row' }, h('div', { class: 'namecell' }, h('span', { class: 'folder' }, icon('folder')), h('span', {}, d.name))),
-          h('td', { class: 'muted' }, d.members.length ? `${d.members.slice(0, 3).join(', ')}${d.members.length > 3 ? ` +${d.members.length - 3}` : ''}` : 'Nobody yet'),
-          h('td', { class: 'muted' }, String(d.items)), h('td', {}, roleName[d.role] || '—'), h('td', { class: 'muted' }, d.last_activity ? ago(d.last_activity) : '—')))))
-        : h('div', { class: 'empty' }, q ? 'No directories match your search.' : 'No shared directories yet. Create a directory and share it, or share a file or folder from My vault.', q ? null : h('button', { class: 'btn primary', onclick: newDirModal }, icon('plus', 'sm'), 'New directory'))),
-  ];
-  return shell(crumbHome(true), [searchBox('Search directories', render), h('button', { class: 'btn primary', onclick: newDirModal }, icon('plus', 'sm'), 'New directory')], body);
 }
 
 // ---------- directory ----------
@@ -636,7 +781,7 @@ function newFileModal(d) {
     if (!name.value.trim()) { err.textContent = 'Give the file a name.'; return; }
     try {
       const id = await invoke('create_text', { dir: d.id, folder: d.folder, name: name.value.trim(), content: picked.template });
-      closeModal(); go({ view: 'edit', id, dir: d.id });
+      closeModal(); go({ view: 'edit', id, dir: d.id, fresh: true });
     } catch (x) { err.textContent = cap(x); }
   } },
     h('h2', {}, 'New file in “', d.folder ? folderName(d.folder) : d.name, '”'),
@@ -682,78 +827,234 @@ async function exportFile(f) {
   try { await invoke('export_file', { file: f.id, path }); toast('Saved. That copy is not encrypted.'); } catch (e) { fail(e); }
   render();
 }
-async function viewDir(id, folder) {
+// ---------- vault views: item list and details ----------
+let chip = 'all';
+const CHIPS = [['all', 'All'], ['files', 'Files'], ['secrets', 'Secrets'], ['temporary', 'Temporary']];
+function chipMatch(f) {
+  if (chip === 'secrets') return isSecret(f.name);
+  if (chip === 'temporary') return !!f.expires_at;
+  return true;
+}
+function kindLine(d) {
+  if (d.is_main) return 'Personal · stays on this computer';
+  if (d.personal) return 'Personal · not shared yet';
+  const others = d.members.filter((m) => !m.is_me).length;
+  const role = d.role === 'owner' ? 'you own it' : d.role === 'editor' ? 'you can edit' : 'view only';
+  return `Shared · ${role} · ${others} other device${others === 1 ? '' : 's'}`;
+}
+function select(sel) { S.route = { ...S.route, sel }; render(); }
+function fileRow(f, on, sub) {
+  return h('button', { class: 'item' + (on ? ' on' : ''), 'aria-current': on ? 'true' : null, onclick: () => select({ t: 'file', id: f.id, dir: f.dir }) },
+    tile(tileKind(f.name)),
+    h('span', { class: 'it' }, h('span', { class: 'in' }, f.name), h('span', { class: 'is' }, sub)),
+    f.expires_at ? h('span', { class: 'pill warn xs' }, `${daysLeft(f.expires_at)}d left`) : h('span', { class: 'iw' }, ago(f.edited_at || f.added_at)));
+}
+function listPane({ head, sub, crumbs, rows, empty, foot, counts }) {
+  const chips = CHIPS.map(([k, l]) => h('button', { class: 'chip' + (chip === k ? ' on' : ''), 'aria-pressed': chip === k ? 'true' : 'false', onclick: () => { chip = k; render(); } },
+    l, counts && counts[k] ? h('span', { class: 'cn' }, String(counts[k])) : null));
+  return h('section', { class: 'list', 'aria-label': 'Items' },
+    h('div', { class: 'lhead' }, head, sub ? h('div', { class: 'lsub' }, sub) : null, crumbs || null,
+      searchBox('Search', render), h('div', { class: 'chips', role: 'group', 'aria-label': 'Show' }, chips)),
+    h('div', { class: 'items' }, rows.length ? rows : h('div', { class: 'lempty' }, empty)),
+    foot ? h('div', { class: 'lfoot' }, foot) : null);
+}
+
+async function viewDir(id, folder, sel) {
   const d = await invoke('dir', { id, folder });
   const canWrite = d.role === 'owner' || d.role === 'editor';
   const q = S.search.trim().toLowerCase();
-  const files = d.files.filter((f) => !q || f.name.toLowerCase().includes(q));
-  const subs = d.subfolders.filter((f) => !q || f.name.toLowerCase().includes(q));
-  const folderRows = subs.map((f) => h('tr', { class: 'click', tabindex: '0', onclick: () => go({ view: 'dir', id: d.id, folder: f.path }), onkeydown: (e) => { if (e.key === 'Enter') go({ view: 'dir', id: d.id, folder: f.path }); } },
-    h('th', { scope: 'row' }, h('div', { class: 'namecell', title: f.name }, h('span', { class: 'folder' }, icon('folder')), h('span', {}, f.name))),
-    h('td', { class: 'muted' }, '—'), h('td', { class: 'muted' }, `${f.items} item${f.items === 1 ? '' : 's'}`), h('td', { class: 'muted' }, 'Folder'),
-    h('td', {}, h('div', { class: 'actions' }, h('button', { class: 'iconbtn bordered', title: 'Share or copy this folder', 'aria-label': `Share ${f.name}`,
-      onclick: (e) => { e.stopPropagation(); shareItemModal(d, { kind: 'folder', path: f.path, name: f.name }); }, onkeydown: (e) => e.stopPropagation() }, icon('send', 'sm'))))));
-  const status = (f) => (f.expires_at ? h('span', { class: 'pill warn' }, `Temporary · ${daysLeft(f.expires_at)} days left`) : h('span', { class: 'pill ok' }, 'Kept'));
-  const rows = files.map((f) => h('tr', {},
-    h('th', { scope: 'row' }, formatOf(f.name)
-      ? h('button', { class: 'namecell link', title: `Open ${f.name}`, onclick: () => go({ view: 'edit', id: f.id, dir: d.id }) }, h('span', { class: 'file' }, icon('filetext')), h('span', {}, f.name), f.version > 1 ? h('span', { class: 'ver' }, `v${f.version}`) : null)
-      : h('div', { class: 'namecell', title: f.name }, h('span', { class: 'file' }, icon('file')), h('span', {}, f.name))),
-    h('td', { class: 'muted' }, f.added_by), h('td', { class: 'muted' }, size(f.size)), h('td', {}, status(f)),
-    h('td', {}, h('div', { class: 'actions' },
-      formatOf(f.name) ? h('button', { class: 'iconbtn bordered', title: canWrite ? 'Open in editor' : 'View', 'aria-label': `${canWrite ? 'Edit' : 'View'} ${f.name}`, onclick: () => go({ view: 'edit', id: f.id, dir: d.id }) }, icon(canWrite ? 'edit' : 'eye', 'sm')) : null,
-      h('button', { class: 'iconbtn bordered', title: 'Share or copy to another directory', 'aria-label': `Share ${f.name}`, onclick: () => shareItemModal(d, { kind: 'file', id: f.id, name: f.name }) }, icon('send', 'sm')),
-      h('button', { class: 'iconbtn bordered', title: 'Save a decrypted copy', 'aria-label': `Save a copy of ${f.name}`, onclick: () => exportFile(f) }, icon('download', 'sm')),
-      f.expires_at ? h('button', { class: 'iconbtn bordered', title: 'Keep (stop it expiring)', 'aria-label': `Keep ${f.name}`, onclick: async () => { try { await invoke('keep_file', { file: f.id }); toast(`Keeping ${f.name}.`); } catch (e) { fail(e); } render(); } }, icon('pin', 'sm')) : null,
-      (canWrite || f.expires_at) ? h('button', { class: 'iconbtn bordered danger', title: 'Delete from this computer', 'aria-label': `Delete ${f.name}`, onclick: async () => {
-        if (await confirmModal({ title: `Delete “${f.name}”?`, body: 'It will be removed from this computer and its key destroyed. Copies on other devices are not affected.', ok: 'Delete', danger: true })) {
-          try { await invoke('delete_file', { file: f.id }); toast('Deleted.'); } catch (e) { fail(e); } render();
-        }
-      } }, icon('trash', 'sm')) : null))));
-  const members = d.personal ? null : h('aside', { class: 'panel', 'aria-label': 'Members' },
-    h('div', { class: 'row' }, h('h2', {}, 'Members'), d.is_owner ? h('button', { class: 'btn small', style: null, onclick: () => shareModal(d) }, icon('plus', 'sm'), 'Add') : null),
-    d.members.map((m) => h('div', { class: 'member' },
-      h('span', { class: 'dot' + (m.is_me || m.trusted ? '' : ' off') }),
-      h('div', { class: 'who' }, h('div', { title: m.label }, m.label), h('div', {}, m.is_me ? 'This computer' : m.trusted ? 'Trusted device' : 'Not paired with you')),
-      h('span', { class: 'role' }, roleName[m.role]),
-      d.is_owner && !m.is_me ? h('button', { class: 'iconbtn', 'aria-label': `Remove ${m.label}`, onclick: async () => {
-        if (await confirmModal({ title: `Remove ${m.label}?`, body: 'They stop getting updates, and their copies are deleted when their device next syncs.', ok: 'Remove', danger: true })) {
-          try { await invoke('unshare', { dir: d.id, device: m.id }); toast('Removed.'); } catch (e) { fail(e); } render();
-        }
-      } }, icon('x', 'sm')) : null)));
-  const note = d.is_main ? h('div', { class: 'banner' }, icon('lock'), 'My vault stays encrypted on this computer and is never shared. To share something from it, use the share button on a file or folder.')
-    : d.personal ? h('div', { class: 'banner' }, icon('lock'), 'Personal until you share it. Nothing here leaves this computer until you add trusted devices with Share.')
-    : !canWrite ? h('div', { class: 'banner' }, icon('users'), 'You have view-only access. Files here come from the owner and editors.') : null;
-  const body = [note,
-    h('div', { class: 'split' },
-      h('section', { class: 'grow', 'aria-label': `Contents of ${d.name}` },
-        h('div', { class: 'headrow' }, h('h1', { class: 'title' }, d.folder ? folderName(d.folder) : d.name),
-          h('span', { class: 'sub' }, d.folder ? `Folder in ${d.name} · ` : `${d.personal ? 'Personal' : 'Shared'} directory · `, `${d.subfolders.length ? d.subfolders.length + ' folder(s), ' : ''}${d.files.length} file(s)`)),
-        (files.length || subs.length) ? h('table', { class: 't fixed' },
-          h('colgroup', {}, h('col', {}), h('col', { class: 'c-by' }), h('col', { class: 'c-size' }), h('col', { class: 'c-status' }), h('col', { class: 'c-act' })),
-          h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Name'), h('th', { scope: 'col' }, 'Added by'), h('th', { scope: 'col' }, 'Size'), h('th', { scope: 'col' }, 'On this computer'), h('th', { scope: 'col' }, h('span', { class: 'sr-only' }, 'Actions')))),
-          h('tbody', {}, folderRows, rows))
-          : h('div', { class: 'empty' }, q ? 'Nothing here matches your search.' : canWrite ? 'Empty. Add files or a whole folder, or write a file here: an .env, JSON, YAML, XML, notes or code.' : 'No files yet.',
-            canWrite && !q ? h('div', { class: 'row' }, h('button', { class: 'btn', onclick: () => newFileModal(d) }, icon('filetext', 'sm'), 'New file'), h('button', { class: 'btn', onclick: () => addFolder(d) }, icon('folderplus', 'sm'), 'Add a folder'), h('button', { class: 'btn primary', onclick: () => addFiles(d) }, icon('plus', 'sm'), 'Add files')) : null)),
-      members)];
-  const crumbs = dirCrumbs(d.id, d.name, d.folder, true);
-  const actions = [searchBox(`Search in ${d.folder ? folderName(d.folder) : d.name}`, render),
-    d.is_owner || d.can_share ? h('button', { class: 'btn', onclick: () => shareModal(d) }, icon('users', 'sm'), 'Share') : null,
-    d.folder ? h('button', { class: 'btn', title: 'Share or copy this folder', onclick: () => shareItemModal(d, { kind: 'folder', path: d.folder, name: folderName(d.folder) }) }, icon('send', 'sm'), 'Share folder') : null,
-    canWrite ? menuButton('New', 'plus', [{ label: 'Folder', icon: 'folderplus', onclick: () => newFolderModal(d) }, { label: 'File (.env, JSON, notes…)', icon: 'filetext', onclick: () => newFileModal(d) }]) : null,
-    canWrite ? menuButton('Add', 'plus', [{ label: 'Files…', icon: 'file', onclick: () => addFiles(d) }, { label: 'A folder…', icon: 'folder', onclick: () => addFolder(d) }], true) : null];
-  return shell(crumbs, actions, body);
+  const files = d.files.filter((f) => (!q || f.name.toLowerCase().includes(q)) && chipMatch(f));
+  const subs = (chip === 'all' || chip === 'files') ? d.subfolders.filter((f) => !q || f.name.toLowerCase().includes(q)) : [];
+  const selFile = sel && sel.t === 'file' ? d.files.find((f) => f.id === sel.id) : null;
+  const rows = [
+    ...subs.map((f) => h('button', { class: 'item', onclick: () => go({ view: 'dir', id: d.id, folder: f.path }) },
+      tile('folder'), h('span', { class: 'it' }, h('span', { class: 'in' }, f.name), h('span', { class: 'is' }, `${f.items} item${f.items === 1 ? '' : 's'}`)),
+      h('span', { class: 'chev', 'aria-hidden': 'true' }, icon('right', 'sm')))),
+    ...files.map((f) => fileRow(f, selFile && selFile.id === f.id, [size(f.size), f.version > 1 ? `v${f.version}` : null, f.added_by].filter(Boolean).join(' · '))),
+  ];
+  const others = d.members.filter((m) => !m.is_me);
+  const head = h('div', { class: 'row' },
+    d.personal ? h('span', { class: 'hicon', 'aria-hidden': 'true' }, icon(d.is_main ? 'lock' : 'folder', 'sm')) : dirDot(d.id),
+    h('h1', { class: 'ltitle', title: d.name }, d.name),
+    others.length ? h('span', { class: 'avs', title: others.map((m) => m.label).join(', ') }, others.slice(0, 4).map((m) => avatar(m.label, 'sm ring'))) : null);
+  const parts = d.folder ? d.folder.split('/') : [];
+  const crumbs = parts.length ? h('nav', { class: 'lcrumbs', 'aria-label': 'Folder path' },
+    h('button', { class: 'iconbtn sm', 'aria-label': 'Up one folder', onclick: () => go({ view: 'dir', id: d.id, folder: parts.slice(0, -1).join('/') }) }, icon('left', 'sm')),
+    h('button', { class: 'lc', onclick: () => go({ view: 'dir', id: d.id, folder: '' }) }, d.name),
+    parts.map((p, i) => [h('span', { class: 'sep', 'aria-hidden': 'true' }, '/'), i === parts.length - 1 ? h('span', { class: 'lc here', 'aria-current': 'page' }, p)
+      : h('button', { class: 'lc', onclick: () => go({ view: 'dir', id: d.id, folder: parts.slice(0, i + 1).join('/') }) }, p)])) : null;
+  const counts = { all: d.files.length + d.subfolders.length, secrets: d.files.filter((f) => isSecret(f.name)).length, temporary: d.files.filter((f) => f.expires_at).length };
+  const foot = canWrite ? [
+    menuButton('Add', 'plus', [{ label: 'Files…', icon: 'file', onclick: () => addFiles(d) }, { label: 'A folder from this computer…', icon: 'folder', onclick: () => addFolder(d) }], true, true),
+    menuButton('New', 'edit', [{ label: 'File (.env, JSON, notes…)', icon: 'filetext', onclick: () => newFileModal(d) }, { label: 'Folder', icon: 'folderplus', onclick: () => newFolderModal(d) }], false, true)] : null;
+  const empty = q || chip !== 'all' ? 'Nothing here matches.' : canWrite ? 'Empty. Add files or a folder, or write a file here: an .env, JSON, YAML, notes or code.' : 'No files yet.';
+  const list = listPane({ head, sub: kindLine(d), crumbs, rows, empty, foot, counts });
+  const detail = selFile ? await fileDetail(selFile, d) : d.folder ? folderDetail(d) : dirDetail(d);
+  return shell3(list, detail);
 }
 
-// Home › Directory › folder › folder. The last part is plain text when `last` is true.
+async function viewAll(temporary) {
+  const files = await invoke('all_files', { temporary });
+  const q = S.search.trim().toLowerCase();
+  const shown = files.filter((f) => (!q || f.name.toLowerCase().includes(q) || f.dir_name.toLowerCase().includes(q)) && chipMatch(f));
+  const sel = S.route.sel && S.route.sel.t === 'file' ? files.find((f) => f.id === S.route.sel.id) : null;
+  const rows = shown.slice(0, 400).map((f) => fileRow(f, sel && sel.id === f.id, [f.dir_name, f.folder || null, size(f.size)].filter(Boolean).join(' · ')));
+  const head = h('div', { class: 'row' }, h('span', { class: 'hicon', 'aria-hidden': 'true' }, icon(temporary ? 'inbox' : 'grid', 'sm')), h('h1', { class: 'ltitle' }, temporary ? 'Received' : 'All items'));
+  const counts = { all: files.length, secrets: files.filter((f) => isSecret(f.name)).length, temporary: files.filter((f) => f.expires_at).length };
+  const list = listPane({ head, sub: temporary ? `Copies from others are removed after 7 days unless you keep them.` : `${files.length} file${files.length === 1 ? '' : 's'} in all your directories`, rows, counts,
+    empty: q || chip !== 'all' ? 'Nothing matches.' : temporary ? 'Nothing received right now.' : 'No files yet. Open My vault to add some.' });
+  let detail;
+  if (sel) { const d = await invoke('dir', { id: sel.dir, folder: sel.folder }); detail = await fileDetail(d.files.find((x) => x.id === sel.id) || sel, d); }
+  else detail = h('section', { class: 'detail' }, h('div', { class: 'dempty' }, emblem('lg'), h('div', { class: 'det' }, 'Select an item'), h('div', { class: 'des' }, temporary ? 'Keep what you want to hold on to. The rest clears by itself.' : 'Search across every directory, or filter by type.')));
+  return shell3(list, detail);
+}
+
+function card(title, ...kids) { return h('section', { class: 'card', 'aria-label': title }, h('h3', { class: 'ch' }, title), ...kids); }
+function kv(k, v) { return h('div', { class: 'kv' }, h('div', { class: 'k' }, k), h('div', { class: 'v' }, v)); }
+function check(ok, text, sub) {
+  return h('div', { class: 'chk' }, h('span', { class: 'ci ' + (ok ? 'ok' : 'wait'), 'aria-hidden': 'true' }, icon(ok ? 'check' : 'clock', 'sm')),
+    h('div', {}, h('div', { class: 'ct' }, text), sub ? h('div', { class: 'cs' }, sub) : null));
+}
+function detailHead(t, name, sub, actions) {
+  return h('div', { class: 'dhead' }, t, h('div', { class: 'dtitle' }, h('h2', { title: name }, name), h('div', { class: 'dsub' }, sub)), h('div', { class: 'dact' }, actions));
+}
+function memberRows(d, manage) {
+  return d.members.map((m) => h('div', { class: 'member' }, avatar(m.is_me ? 'You' : m.label),
+    h('div', { class: 'who' }, h('div', { class: 'wn' }, m.is_me ? 'You' : m.label), h('div', { class: 'ws' }, m.is_me ? 'This computer' : m.trusted ? 'Trusted device' : 'Not paired with you · gets files through the owner')),
+    h('span', { class: 'role' }, roleName[m.role]),
+    manage && !m.is_me ? h('button', { class: 'iconbtn sm', 'aria-label': `Remove ${m.label}`, title: 'Remove', onclick: async () => {
+      if (await confirmModal({ title: `Remove ${m.label}?`, body: 'They stop getting updates, and their copies are deleted when their device next syncs.', ok: 'Remove', danger: true })) {
+        try { await invoke('unshare', { dir: d.id, device: m.id }); toast('Removed.'); } catch (e) { fail(e); } render();
+      }
+    } }, icon('x', 'sm')) : null));
+}
+
+async function fileDetail(f, d) {
+  const fmt = formatOf(f.name);
+  const canWrite = d.role === 'owner' || d.role === 'editor';
+  const kindT = tileKind(f.name);
+  const where = [d.name, f.folder || null].filter(Boolean).join(' / ');
+  const more = [];
+  if (f.expires_at) more.push({ label: 'Keep (stop it being removed)', icon: 'pin', onclick: async () => { try { await invoke('keep_file', { file: f.id }); toast(`Keeping ${f.name}.`); } catch (e) { fail(e); } render(); } });
+  if (canWrite || f.expires_at) more.push({ label: 'Delete from this computer', icon: 'trash', onclick: async () => {
+    if (await confirmModal({ title: `Delete “${f.name}”?`, body: 'It will be removed from this computer and its key destroyed. Copies on other devices are not affected.', ok: 'Delete', danger: true })) {
+      try { await invoke('delete_file', { file: f.id }); toast('Deleted.'); S.route = { ...S.route, sel: null }; } catch (e) { fail(e); } render();
+    }
+  } });
+  const actions = [
+    fmt ? h('button', { class: 'btn primary', onclick: () => go({ view: 'edit', id: f.id, dir: f.dir }) }, icon(canWrite ? 'edit' : 'eye', 'sm'), canWrite ? 'Edit' : 'Open')
+      : h('button', { class: 'btn primary', onclick: () => exportFile(f) }, icon('download', 'sm'), 'Save a copy'),
+    h('button', { class: 'btn', onclick: () => shareItemModal(d, { kind: 'file', id: f.id, name: f.name }) }, icon('send', 'sm'), 'Share'),
+    fmt ? h('button', { class: 'btn', onclick: () => exportFile(f) }, icon('download', 'sm'), 'Save a copy') : null,
+    more.length ? menuButton('', 'more', more, false, false, 'More actions') : null];
+  const body = [];
+  if (fmt) body.push(await textCard(f, fmt));
+  const others = d.members.filter((m) => !m.is_me);
+  const delivered = f.mine && f.recipients > 0 ? Math.min(f.delivered, f.recipients) : 0;
+  body.push(h('div', { class: 'cards' },
+    card('Details', h('div', { class: 'kvs' },
+      kv('Size', size(f.size)), kv('Type', fmt ? `${badgeOf(fmt)} text` : (extOf(f.name) || 'file').toUpperCase()),
+      kv('Added by', f.added_by), kv('Added', stamp(f.added_at)),
+      kv('Version', f.version > 1 ? `${f.version} · ${f.edited_by || ''}` : '1'),
+      kv('On this computer', f.expires_at ? h('span', { class: 'warnt' }, `Temporary · ${daysLeft(f.expires_at)} days left`) : h('span', { class: 'okt' }, 'Kept')))),
+    card('Protection',
+      check(true, 'Encrypted with its own key', 'Never stored unencrypted on this computer'),
+      f.signed ? check(true, 'Signature verified', `Signed by ${f.author}, so nobody changed it on the way`) : check(false, 'Not signed yet', 'Signed when it’s next saved'),
+      d.personal ? check(true, 'Stays on this computer', 'Personal: never sent to other devices')
+        : f.mine ? check(delivered >= f.recipients, f.recipients ? `Delivered to ${delivered} of ${f.recipients} device${f.recipients === 1 ? '' : 's'}` : 'No devices to deliver to yet', delivered >= f.recipients ? 'Every device you share with has this version' : 'The rest get it when they’re online')
+          : check(true, `Received from ${f.author}`, 'You’ll keep this version until a newer one arrives')),
+    !d.personal ? card(`Shared with ${others.length} device${others.length === 1 ? '' : 's'}`, memberRows(d, false)) : null,
+    activityCard(f)));
+  return h('section', { class: 'detail', 'aria-label': `Details of ${f.name}` },
+    detailHead(tile(kindT, 'xl'), f.name, [where, f.version > 1 ? `version ${f.version}` : null, f.edited_by && f.edited_at ? `edited by ${f.edited_by} ${ago(f.edited_at)}` : null].filter(Boolean).join(' · '), actions),
+    h('div', { class: 'dbody' }, body));
+}
+
+function activityCard(f) {
+  const box = h('div', { class: 'acts' }, h('div', { class: 'hint' }, 'Loading…'));
+  invoke('file_activity', { file: f.id }).then((list) => {
+    box.replaceChildren(...(list.length ? list.map((e) => h('div', { class: 'act' }, eventIcon(e.event), h('span', { class: 'at' }, e.details), h('span', { class: 'aw' }, ago(e.time))))
+      : [h('div', { class: 'hint' }, 'Nothing yet.')]));
+  }).catch(() => box.replaceChildren(h('div', { class: 'hint' }, 'Couldn’t load activity.')));
+  return card('Recent activity', box);
+}
+function eventIcon(ev) {
+  const m = { file_received: 'download', receipt: 'eye', delivered: 'send', file_edited: 'edit', file_updated: 'edit', file_added: 'plus', file_created: 'plus', file_exported: 'download', file_kept: 'pin', file_copied: 'copy', file_moved: 'copy' };
+  return h('span', { class: 'aic', 'aria-hidden': 'true' }, icon(m[ev] || 'clock', 'xs'));
+}
+
+// .env files as a list of variables (like a password manager's fields); other text as a short preview.
+async function textCard(f, fmt) {
+  let t;
+  try { t = await invoke('read_text', { file: f.id }); } catch (e) { return card('Contents', h('div', { class: 'hint' }, cap(e))); }
+  if (fmt === 'env') {
+    const vars = [];
+    t.content.split('\n').forEach((line) => {
+      const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*(.*)$/.exec(line);
+      if (m && !line.trim().startsWith('#')) vars.push({ k: m[1], v: m[2].replace(/^(['"])(.*)\1$/, '$2') });
+    });
+    let all = false;
+    const shown = new Set();
+    const rows = h('div', { class: 'vars' });
+    const paint = () => rows.replaceChildren(...vars.map((x, i) => {
+      const vis = all || shown.has(i);
+      return h('div', { class: 'var' },
+        h('div', { class: 'vk', title: x.k }, x.k),
+        h('div', { class: 'vv' + (vis ? '' : ' masked') }, vis ? (x.v || '(empty)') : '•'.repeat(Math.min(Math.max(x.v.length, 8), 22))),
+        h('button', { class: 'iconbtn sm', 'aria-label': `${vis ? 'Hide' : 'Show'} ${x.k}`, title: vis ? 'Hide' : 'Show', onclick: () => { if (shown.has(i)) shown.delete(i); else shown.add(i); paint(); } }, icon(vis ? 'eyeoff' : 'eye', 'sm')),
+        h('button', { class: 'iconbtn sm', 'aria-label': `Copy ${x.k}`, title: 'Copy value', onclick: async () => { try { await invoke('copy_secret', { text: x.v }); toast(`${x.k} copied. It’s cleared from the clipboard in 30 seconds.`); } catch (e) { fail(e); } } }, icon('copy', 'sm')));
+    }));
+    paint();
+    const problem = validate('env', t.content);
+    const allBtn = h('button', { class: 'btn xs', onclick: () => { all = !all; shown.clear(); allBtn.replaceChildren(icon(all ? 'eyeoff' : 'eye', 'xs'), all ? 'Hide all' : 'Show all'); paint(); } }, icon('eye', 'xs'), 'Show all');
+    return h('section', { class: 'card wide', 'aria-label': 'Variables' },
+      h('div', { class: 'row' }, h('h3', { class: 'ch' }, `${vars.length} variable${vars.length === 1 ? '' : 's'}`),
+        h('span', { class: 'pill ' + (problem ? 'bad' : 'ok') + ' xs' }, problem ? 'Check format' : 'Valid .env'),
+        h('span', { class: 'grow' }), allBtn,
+        h('button', { class: 'btn xs', onclick: async () => { try { await invoke('copy_secret', { text: t.content }); toast('File copied. It’s cleared from the clipboard in 30 seconds.'); } catch (e) { fail(e); } } }, icon('copy', 'xs'), 'Copy file')),
+      vars.length ? rows : h('div', { class: 'hint' }, 'No variables yet. Edit the file to add KEY=value lines.'),
+      h('div', { class: 'hint row' }, icon('clock', 'xs'), 'Copied values are cleared from the clipboard after 30 seconds.'));
+  }
+  const lines = t.content.split('\n');
+  const masked = ['ini', 'toml', 'yaml'].includes(fmt);
+  const pre = h('pre', { class: 'preview' }, lines.slice(0, 14).map((l) => (masked ? maskLine(fmt, l) : l)).join('\n') + (lines.length > 14 ? '\n…' : ''));
+  return h('section', { class: 'card wide', 'aria-label': 'Preview' },
+    h('div', { class: 'row' }, h('h3', { class: 'ch' }, 'Preview'), masked ? h('span', { class: 'hint' }, 'Values hidden') : null, h('span', { class: 'grow' }),
+      h('span', { class: 'hint' }, `${lines.length} lines`)), pre);
+}
+
+function dirDetail(d) {
+  const canShare = d.is_owner || d.can_share;
+  const others = d.members.filter((m) => !m.is_me);
+  const t = d.personal ? h('span', { class: 'tile xl dirtile', 'aria-hidden': 'true' }, icon(d.is_main ? 'lock' : 'folder')) : (() => { const x = h('span', { class: 'tile xl dirtile', 'aria-hidden': 'true' }, icon('users')); x.style.background = dotColor(d.id); x.style.color = '#12161C'; return x; })();
+  const body = [];
+  if (d.is_main) body.push(h('div', { class: 'note-card' }, icon('lock'), h('div', {}, h('b', {}, 'Only on this computer. '), 'My vault is never shared. To share something in it, select a file and choose Share, or open a folder and choose Share folder. A separate encrypted copy is sent; this one stays here.')));
+  else if (d.personal) body.push(h('div', { class: 'note-card' }, icon('lock'), h('div', {}, h('b', {}, 'Personal until you share it. '), 'Nothing here leaves this computer until you add trusted devices with Share.')));
+  else if (d.role === 'viewer') body.push(h('div', { class: 'note-card' }, icon('eye'), h('div', {}, h('b', {}, 'View only. '), 'Files here come from the owner and editors. Received files are temporary until you keep them.')));
+  body.push(h('div', { class: 'cards' },
+    !d.personal ? card(`Members · ${d.members.length}`, memberRows(d, d.is_owner), d.is_owner ? h('button', { class: 'btn', onclick: () => shareModal(d) }, icon('plus', 'sm'), 'Add a device') : null) : null,
+    card('About', h('div', { class: 'kvs' }, kv('Items', `${d.files.length} file${d.files.length === 1 ? '' : 's'}, ${d.subfolders.length} folder${d.subfolders.length === 1 ? '' : 's'}`),
+      kv('Your role', roleName[d.role] || '—'), kv('Stored', 'Encrypted on this computer'), kv('Syncs with', d.personal ? 'Nobody' : `${others.length} device${others.length === 1 ? '' : 's'}`))),
+    h('section', { class: 'card tipcard', 'aria-label': 'Tip' }, h('div', { class: 'dempty sm' }, emblem(), h('div', { class: 'des' }, 'Select an item to see who has it, its signature and its history.')))));
+  return h('section', { class: 'detail', 'aria-label': `About ${d.name}` },
+    detailHead(t, d.name, kindLine(d), [canShare ? h('button', { class: 'btn primary', onclick: () => shareModal(d) }, icon('users', 'sm'), d.personal ? 'Share directory' : 'Add a device') : null]),
+    h('div', { class: 'dbody' }, body));
+}
+function folderDetail(d) {
+  const n = d.files.length + d.subfolders.length;
+  return h('section', { class: 'detail', 'aria-label': `About ${folderName(d.folder)}` },
+    detailHead(tile('folder', 'xl'), folderName(d.folder), `Folder in ${d.name} · ${n} item${n === 1 ? '' : 's'}`,
+      [h('button', { class: 'btn primary', onclick: () => shareItemModal(d, { kind: 'folder', path: d.folder, name: folderName(d.folder) }) }, icon('send', 'sm'), 'Share folder')]),
+    h('div', { class: 'dbody' }, h('div', { class: 'dempty' }, emblem('lg'), h('div', { class: 'det' }, 'Select an item'), h('div', { class: 'des' }, 'Or share the whole folder: a separate encrypted copy goes to the devices you choose.'))));
+}
+
+// Directory › folder › folder, as buttons. The last part is plain text when `last` is true.
 function dirCrumbs(id, name, folder, last) {
-  const out = [crumbHome(false), h('span', { class: 'sep' }, icon('right', 'sm'))];
+  const out = [h('button', { onclick: () => go({ view: 'dir', id, folder: '' }) }, name)];
   const parts = folder ? folder.split('/') : [];
-  const atDir = !parts.length && last;
-  out.push(atDir ? h('span', { class: 'here', 'aria-current': 'page', title: name }, name) : h('button', { onclick: () => go({ view: 'dir', id, folder: '' }) }, name));
   let acc = '';
   parts.forEach((p, i) => {
-    acc = joinPath(acc, p);
-    const path = acc;
+    acc = joinPath(acc, p); const path = acc;
     out.push(h('span', { class: 'sep' }, icon('right', 'sm')));
     out.push(i === parts.length - 1 && last ? h('span', { class: 'here', 'aria-current': 'page', title: p }, p) : h('button', { onclick: () => go({ view: 'dir', id, folder: path }) }, p));
   });
@@ -764,7 +1065,7 @@ function dirCrumbs(id, name, folder, last) {
 async function viewEdit(id) {
   const f = await invoke('read_text', { file: id });
   const fmt = formatOf(f.name) || 'txt';
-  const ed = { id, dir: f.dir, folder: f.folder, base: f.version, original: f.content, hidden: fmt === 'env' && f.content.trim().length > 0 };
+  const ed = { id, dir: f.dir, folder: f.folder, base: f.version, original: f.content, hidden: fmt === 'env' && f.content.trim().length > 0 && !S.route.fresh };
   S.editor = ed; S.dirty = false;
   const ta = h('textarea', { class: 'code', id: 'editor-text', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', wrap: 'off',
     'aria-label': `Contents of ${f.name}`, readonly: !f.can_edit });
@@ -879,20 +1180,37 @@ function waitingModal(text) {
     h('div', { class: 'foot' }, h('button', { class: 'btn big', onclick: closeModal }, 'Cancel'))), () => invoke('pair_cancel').catch(() => {}));
 }
 async function viewDevices() {
-  const list = await invoke('devices');
+  const [list, dirs] = [await invoke('devices'), SIDE.dirs];
   const st = S.status;
   clearInterval(pairTick); pairTick = null;
-  let left;
+  const q = S.search.trim().toLowerCase();
+  // Which directories each device is in, from the directory views we already have.
+  const shares = {};
+  await Promise.all(dirs.filter((d) => !d.personal).map(async (d) => {
+    try { const v = await invoke('dir', { id: d.id, folder: '' }); v.members.forEach((m) => { if (!m.is_me) (shares[m.id] = shares[m.id] || []).push(d.name); }); } catch (e) { /* skip */ }
+  }));
+  const cards = list.filter((d) => !q || d.name.toLowerCase().includes(q)).map((d) => h('section', { class: 'card dev', 'aria-label': d.name },
+    h('div', { class: 'row' }, avatar(d.name, 'lg'),
+      h('div', { class: 'grow' }, h('div', { class: 'dn' }, d.name), h('div', { class: 'ds mono', title: d.id }, shortId(d.id))),
+      menuButton('', 'more', [{ label: 'Copy device ID', icon: 'copy', onclick: async () => { try { await navigator.clipboard.writeText(d.id); toast('Device ID copied.'); } catch (e) { fail(e); } } },
+        { label: 'Remove this device', icon: 'trash', onclick: async () => {
+          if (await confirmModal({ title: `Remove ${d.name}?`, body: 'It will be refused from now on, and would need a new 6-digit code to connect again. Directory memberships stay until you change them.', ok: 'Remove device', danger: true })) {
+            try { await invoke('untrust', { device: d.id }); toast('Device removed.'); } catch (e) { fail(e); } render();
+          }
+        } }], false, false, `Options for ${d.name}`)),
+    h('div', { class: 'devline' }, icon('shield', 'xs'), `Trusted since ${date(d.trusted_since)}`),
+    h('div', { class: 'devline' }, icon('users', 'xs'), (shares[d.id] || []).length ? `Shares ${shares[d.id].join(', ')}` : 'No shared directories yet'),
+    d.queued ? h('div', { class: 'devline warnt' }, icon('send', 'xs'), `${d.queued} item${d.queued === 1 ? '' : 's'} waiting until it’s online`) : h('div', { class: 'devline okt' }, icon('check', 'xs'), 'Up to date')));
+  let side;
   if (S.incoming) {
     const r = S.incoming;
-    left = h('section', { class: 'request', 'aria-label': 'Connection request' },
-      h('div', { class: 'kicker' }, 'NEW CONNECTION REQUEST'),
-      h('div', { class: 'who' }, r.name, ' wants to connect'),
-      h('div', { class: 'meta' }, 'Device ID ', r.device_id),
-      h('div', {}, 'If you are expecting this, read this code to them. If you are not, ignore it and stop pairing.'),
-      h('div', { class: 'bigcode', 'aria-label': `Pairing code ${r.code}` }, r.code),
-      h('div', { class: 'hint' }, `${r.tries} tries · valid ${r.minutes} minutes`),
-      h('div', { class: 'row' }, h('button', { class: 'btn', onclick: async () => { await invoke('close_pairing'); S.incoming = null; toast('Pairing stopped.'); render(); } }, 'Stop pairing')));
+    side = h('section', { class: 'card request', 'aria-label': 'Connection request' },
+      h('div', { class: 'kicker' }, 'New connection request'),
+      h('div', { class: 'row' }, avatar(r.name, 'lg'), h('div', {}, h('div', { class: 'dn' }, r.name), h('div', { class: 'ds mono', title: r.device_id }, shortId(r.device_id)))),
+      h('p', {}, 'Expecting this? Read them this code. If not, stop pairing.'),
+      h('div', { class: 'bigcode', 'aria-label': `Pairing code ${r.code}` }, r.code.replace(' ', '').split('').map((c, i) => [i === 3 ? h('span', { class: 'gap' }) : null, h('span', { class: 'digit' }, c)])),
+      h('div', { class: 'hint row' }, icon('clock', 'xs'), `${r.tries} tries · valid ${r.minutes} minutes`),
+      h('button', { class: 'btn', onclick: async () => { await invoke('close_pairing'); S.incoming = null; toast('Pairing stopped.'); render(); } }, 'Stop pairing'));
   } else {
     const timer = h('span', {});
     let remaining = st.pairing_left;
@@ -900,18 +1218,18 @@ async function viewDevices() {
       timer.textContent = mmss(remaining);
       pairTick = setInterval(() => { remaining -= 1; if (remaining <= 0) { clearInterval(pairTick); render(); } else timer.textContent = mmss(remaining); }, 1000);
     }
-    left = h('section', { class: 'idle', 'aria-label': 'Let a device connect' },
-      h('h2', {}, 'Let another device connect'),
-      h('div', { class: 'hint' }, 'Give them your device ID, then open pairing. When their request arrives, a 6-digit code appears here for you to read to them.'),
+    side = h('section', { class: 'card', 'aria-label': 'Let a device connect' },
+      h('h2', { class: 'ch' }, 'Let a device connect'),
+      h('p', { class: 'hint' }, 'Send them your device ID, then open pairing. When their request arrives, a 6-digit code appears here to read to them.'),
       h('div', { class: 'myid' }, h('span', { class: 'mono' }, st.device_id),
-        h('button', { class: 'iconbtn', 'aria-label': 'Copy device ID', onclick: async () => { try { await navigator.clipboard.writeText(st.device_id); toast('Device ID copied.'); } catch (e) { fail('Copy failed. Select the ID and copy it.'); } } }, icon('copy', 'sm'))),
+        h('button', { class: 'iconbtn sm', 'aria-label': 'Copy your device ID', onclick: async () => { try { await navigator.clipboard.writeText(st.device_id); toast('Device ID copied.'); } catch (e) { fail('Copy failed. Select the ID and copy it.'); } } }, icon('copy', 'sm'))),
       remaining
         ? h('div', { class: 'row' }, h('span', { class: 'pill alert' }, 'Pairing open · ', timer, ' left'), h('button', { class: 'btn', onclick: async () => { await invoke('close_pairing'); render(); } }, 'Stop'))
-        : h('div', { class: 'row' }, h('button', { class: 'btn primary', onclick: async () => { try { await invoke('open_pairing'); toast('Pairing is open for 5 minutes.'); } catch (e) { fail(e); } render(); } }, 'Open pairing for 5 minutes')));
+        : h('button', { class: 'btn primary', onclick: async () => { try { await invoke('open_pairing'); toast('Pairing is open for 5 minutes.'); } catch (e) { fail(e); } render(); } }, 'Open pairing for 5 minutes'));
   }
   const idInput = h('input', { class: 'input mono', id: 'peer-id', placeholder: 'Paste their device ID', spellcheck: 'false', autocomplete: 'off' });
   const cerr = h('div', { class: 'error' });
-  const connect = h('form', { class: 'connect', 'aria-label': 'Connect to another device', onsubmit: async (e) => {
+  const connect = h('form', { class: 'card', 'aria-label': 'Connect to a device', onsubmit: async (e) => {
     e.preventDefault(); cerr.textContent = '';
     const id = idInput.value.trim();
     if (!/^[0-9a-f]{64}$/i.test(id)) { cerr.textContent = 'A device ID is 64 letters and numbers.'; return; }
@@ -919,31 +1237,23 @@ async function viewDevices() {
     waitingModal('Asking that device to pair. They need to have pairing open in movv.');
     try { await invoke('pair_start', { deviceId: id }); } catch (x) { closeModal(); cerr.textContent = String(x); }
   } },
-    h('h2', {}, 'Connect to another device'),
-    h('div', { class: 'hint' }, 'Ask them to open pairing first. They will see a code to read to you.'),
+    h('h2', { class: 'ch' }, 'Connect to a device'),
+    h('p', { class: 'hint' }, 'Ask them to open pairing first. They’ll see a code to read to you.'),
     h('label', { class: 'lbl', for: 'peer-id' }, 'Their device ID'), idInput, cerr,
-    h('button', { class: 'btn primary big', type: 'submit' }, icon('send', 'sm'), 'Send request'));
-  const table = list.length ? h('table', { class: 't' },
-    h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Device'), h('th', { scope: 'col' }, 'Device ID'), h('th', { scope: 'col' }, 'Trusted since'), h('th', { scope: 'col' }, 'Waiting to send'), h('th', { scope: 'col' }, h('span', { class: 'sr-only' }, 'Actions')))),
-    h('tbody', {}, list.map((d) => h('tr', {},
-      h('th', { scope: 'row' }, d.name), h('td', { class: 'mono', title: d.id }, shortId(d.id)), h('td', { class: 'muted' }, date(d.trusted_since)),
-      h('td', { class: 'muted' }, d.queued ? `${d.queued} item(s)` : '—'),
-      h('td', {}, h('div', { class: 'actions' }, h('button', { class: 'btn small danger', onclick: async () => {
-        if (await confirmModal({ title: `Remove ${d.name}?`, body: 'It will be refused from now on, and would need a new 6-digit code to connect again. Directory memberships stay until you change them.', ok: 'Remove device', danger: true })) {
-          try { await invoke('untrust', { device: d.id }); toast('Device removed.'); } catch (e) { fail(e); } render();
-        }
-      } }, 'Remove')))))))
-    : h('div', { class: 'empty' }, 'No trusted devices yet. Pair with a family member or colleague to start sharing.');
-  const body = [
-    h('div', {}, h('h1', { class: 'title' }, 'Trusted devices'), h('div', { class: 'sub' }, 'A device is approved once with a 6-digit code. After that it can reconnect any time. Every other device is refused.')),
-    h('div', { class: 'pairgrid' }, left, connect),
-    table];
+    h('button', { class: 'btn primary', type: 'submit' }, icon('send', 'sm'), 'Send request'));
+  const body = h('div', { class: 'devpage' },
+    h('section', { class: 'grow', 'aria-label': 'Trusted devices' },
+      h('div', { class: 'phead' }, h('div', { class: 'grow' }, h('h1', { class: 'title' }, 'Trusted devices'), h('div', { class: 'sub' }, 'Each was approved once with a 6-digit code. Every other device is refused.')),
+        list.length > 3 ? searchBox('Search devices', render, 'dev-search') : null),
+      cards.length ? h('div', { class: 'devgrid' }, cards) : h('div', { class: 'empty' }, icon('shield'), q ? 'No devices match.' : 'No trusted devices yet. Pair with a family member or colleague to start sharing.')),
+    h('aside', { class: 'devside', 'aria-label': 'Pairing' }, side, connect));
   return shell(h('span', { class: 'here' }, 'Trusted devices'), [], body);
 }
 
 // ---------- settings ----------
 async function viewSettings() {
-  const cfg = await invoke('get_settings');
+  const tab = S.route.tab || 'general';
+  const [cfg, prefs] = [await invoke('get_settings'), await invoke('get_notice_prefs')];
   const st = S.status;
   const save = async (patch) => {
     const next = { keepRunning: cfg.keep_running, lockMinutes: cfg.lock_minutes, startAtLogin: cfg.start_at_login, ...patch };
@@ -954,52 +1264,72 @@ async function viewSettings() {
     } catch (e) { fail(e); }
     render();
   };
-  const toggle = (id, on, label, hint, onchange) => h('div', { class: 'setting' },
-    h('div', {}, h('label', { class: 'lbl', for: id }, label), h('div', { class: 'hint' }, hint)),
-    h('input', { type: 'checkbox', class: 'switch', id, role: 'switch', checked: on, onchange: (e) => onchange(e.target.checked) }));
-  const lockSel = h('select', { class: 'input', id: 'set-lock', onchange: (e) => save({ lockMinutes: Number(e.target.value) }) },
-    [[5, '5 minutes'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'], [240, '4 hours'], [0, 'Never']].map(([v, l]) => h('option', { value: String(v), selected: cfg.lock_minutes === v }, l)));
-  const body = [
-    h('div', {}, h('h1', { class: 'title' }, 'Settings'), h('div', { class: 'sub' }, 'These settings are for this computer only.')),
-    h('section', { class: 'settings', 'aria-label': 'Running in the background' },
-      h('h2', {}, 'Running in the background'),
-      toggle('set-bg', cfg.keep_running, 'Keep movv running when the window is closed',
-        'movv stays in the menu bar (Mac) or system tray (Windows, Linux) so files keep arriving. Use Quit in its menu to stop it.', (v) => save({ keepRunning: v })),
-      toggle('set-login', cfg.start_at_login, 'Start movv when I log in', 'It starts in the menu bar or tray. You still unlock it with your password.', (v) => save({ startAtLogin: v }))),
-    h('section', { class: 'settings', 'aria-label': 'Security' },
-      h('h2', {}, 'Security'),
-      h('div', { class: 'setting' },
-        h('div', {}, h('label', { class: 'lbl', for: 'set-lock' }, 'Lock the vault after inactivity'),
-          h('div', { class: 'hint' }, 'While locked, nothing can be read and movv can’t receive files. To receive while you’re away, choose a longer time.')),
-        lockSel),
-      h('div', { class: 'setting' },
-        h('div', {}, h('div', { class: 'lbl' }, 'Recovery phrase'),
-          h('div', { class: 'hint' }, st.has_recovery ? 'Set up. If you forget your password, choose “Forgot your password?” on the unlock screen and enter your 12 words.'
-            : 'Not set up. If you forget your password, your files can’t be recovered.')),
-        h('button', { class: 'btn' + (st.has_recovery ? '' : ' primary'), onclick: recoveryStartModal }, st.has_recovery ? 'Make a new phrase' : 'Set up'))),
-    h('section', { class: 'settings', 'aria-label': 'This device' },
-      h('h2', {}, 'This device'),
-      h('div', { class: 'setting' }, h('div', {}, h('div', { class: 'lbl' }, 'Name'), h('div', { class: 'hint' }, st.device_name || ''))),
+  const savePrefs = async (patch) => {
+    try { await invoke('set_notice_prefs', { prefs: { ...prefs, ...patch } }); toast('Saved.'); } catch (e) { fail(e); }
+    render();
+  };
+  const toggle = (id, on, label, hint, onchange, locked) => h('div', { class: 'setting' },
+    h('div', { class: 'grow' }, h('label', { class: 'lbl', for: id }, label), h('div', { class: 'hint' }, hint)),
+    locked ? h('span', { class: 'hint' }, 'Always on') : null,
+    h('input', { type: 'checkbox', class: 'switch', id, role: 'switch', checked: on, disabled: !!locked, onchange: (e) => onchange && onchange(e.target.checked) }));
+  const tabs = [['general', 'General'], ['notifications', 'Notifications'], ['security', 'Security'], ['device', 'This device']];
+  let body;
+  if (tab === 'notifications') {
+    body = h('div', { class: 'scols' },
+      h('section', { class: 'card settings', 'aria-label': 'Tell me when' }, h('h2', { class: 'ch' }, 'Tell me when'),
+        toggle('np-del', prefs.delivered, 'My files are delivered', 'When every device you share with has the file.', (v) => savePrefs({ delivered: v })),
+        toggle('np-open', prefs.opened, 'Someone opens my file', 'Only for files you added, and only if their device sends receipts.', (v) => savePrefs({ opened: v })),
+        toggle('np-save', prefs.saved, 'Someone saves a decrypted copy', 'The copy is outside their vault, so you may want to know.', (v) => savePrefs({ saved: v })),
+        toggle('np-chg', prefs.changed, 'A shared file is added or changes', 'A new file from someone else, or a new version of a text file.', (v) => savePrefs({ changed: v })),
+        toggle('np-exp', prefs.expiring, 'A received file is about to be removed', 'Two days before a temporary copy is cleared.', (v) => savePrefs({ expiring: v })),
+        toggle('np-pair', true, 'A device asks to connect', 'Pairing requests and devices that were refused.', null, true)),
+      h('div', { class: 'stack' },
+        h('section', { class: 'card settings', 'aria-label': 'How' }, h('h2', { class: 'ch' }, 'How'),
+          toggle('np-desk', prefs.desktop, 'Desktop alerts', 'Show a system notification, also while movv runs in the menu bar or tray.', (v) => savePrefs({ desktop: v })),
+          toggle('np-hide', prefs.hide_names, 'Hide file names in alerts', 'Alerts say “A file of yours was opened”, so names never show on your lock screen.', (v) => savePrefs({ hide_names: v }))),
+        h('section', { class: 'card settings', 'aria-label': 'Your privacy' }, h('h2', { class: 'ch' }, 'Your privacy'),
+          toggle('np-rcpt', prefs.send_receipts, 'Send receipts when I open or save files', 'The person who added a file sees that you opened it or saved a copy. Turn this off and they won’t, and you won’t see theirs either.', (v) => savePrefs({ send_receipts: v })),
+          h('div', { class: 'infoline' }, icon('lock', 'sm'), h('span', {}, 'Receipts are signed and encrypted, and go only to the file’s author through the same trusted connection as your files. No server sees them.')))));
+  } else if (tab === 'security') {
+    const lockSel = h('select', { class: 'input auto', id: 'set-lock', onchange: (e) => save({ lockMinutes: Number(e.target.value) }) },
+      [[5, '5 minutes'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'], [240, '4 hours'], [0, 'Never']].map(([v, l]) => h('option', { value: String(v), selected: cfg.lock_minutes === v }, l)));
+    body = h('section', { class: 'card settings narrow', 'aria-label': 'Security' }, h('h2', { class: 'ch' }, 'Security'),
+      h('div', { class: 'setting' }, h('div', { class: 'grow' }, h('label', { class: 'lbl', for: 'set-lock' }, 'Lock the vault after inactivity'),
+        h('div', { class: 'hint' }, 'While locked, nothing can be read and movv can’t receive files. To receive while you’re away, choose a longer time.')), lockSel),
+      h('div', { class: 'setting' }, h('div', { class: 'grow' }, h('div', { class: 'lbl' }, 'Recovery phrase'),
+        h('div', { class: 'hint' }, st.has_recovery ? 'Set up. If you forget your password, choose “Forgot your password?” on the unlock screen and enter your 12 words.' : 'Not set up. If you forget your password, your files can’t be recovered.')),
+        h('button', { class: 'btn' + (st.has_recovery ? '' : ' primary'), onclick: recoveryStartModal }, st.has_recovery ? 'Make a new phrase' : 'Set up')));
+  } else if (tab === 'device') {
+    body = h('section', { class: 'card settings narrow', 'aria-label': 'This device' }, h('h2', { class: 'ch' }, 'This device'),
+      h('div', { class: 'setting' }, h('div', { class: 'grow' }, h('div', { class: 'lbl' }, 'Name'), h('div', { class: 'hint' }, st.device_name || ''))),
       h('div', { class: 'setting' }, h('div', { class: 'grow' }, h('div', { class: 'lbl' }, 'Device ID'), h('div', { class: 'mono idfull' }, st.device_id || '')),
         h('button', { class: 'iconbtn', 'aria-label': 'Copy device ID', onclick: async () => { try { await navigator.clipboard.writeText(st.device_id); toast('Device ID copied.'); } catch (e) { fail('Copy failed.'); } } }, icon('copy', 'sm'))),
-      h('div', { class: 'setting' }, h('div', {}, h('div', { class: 'lbl' }, 'movv version'), h('div', { class: 'hint' }, cfg.version)))),
-  ];
-  return shell(h('span', { class: 'here' }, 'Settings'), [], body);
+      h('div', { class: 'setting' }, h('div', { class: 'grow' }, h('div', { class: 'lbl' }, 'movv version'), h('div', { class: 'hint' }, cfg.version))));
+  } else {
+    body = h('section', { class: 'card settings narrow', 'aria-label': 'Running in the background' }, h('h2', { class: 'ch' }, 'Running in the background'),
+      toggle('set-bg', cfg.keep_running, 'Keep movv running when the window is closed', 'movv stays in the menu bar (Mac) or system tray (Windows, Linux) so files keep arriving. Use Quit in its menu to stop it.', (v) => save({ keepRunning: v })),
+      toggle('set-login', cfg.start_at_login, 'Start movv when I log in', 'It starts in the menu bar or tray. You still unlock it with your password.', (v) => save({ startAtLogin: v })));
+  }
+  const page = h('div', { class: 'spage' },
+    h('div', {}, h('h1', { class: 'title' }, 'Settings'), h('div', { class: 'sub' }, 'For this computer only.')),
+    h('nav', { class: 'tabs', 'aria-label': 'Settings sections' }, tabs.map(([k, l]) => h('button', { class: 'tab' + (tab === k ? ' on' : ''), 'aria-current': tab === k ? 'page' : null, onclick: () => go({ view: 'settings', tab: k }, true) }, l))),
+    body);
+  return shell(h('span', { class: 'here' }, 'Settings'), [], page);
 }
 
-// ---------- audit ----------
+// ---------- activity (audit) ----------
 const EVENT_GROUPS = {
   connections: ['pair_request', 'pair_request_refused', 'pair_failed', 'device_trusted', 'device_removed', 'connection_refused'],
-  files: ['file_added', 'file_created', 'file_edited', 'file_received', 'file_exported', 'file_kept', 'file_deleted', 'file_copied', 'file_moved', 'folder_copied', 'folder_moved', 'temporary_file_cleared', 'delivered', 'delivery_refused', 'transfer_rejected'],
+  files: ['file_added', 'file_created', 'file_edited', 'file_updated', 'file_received', 'file_exported', 'file_kept', 'file_deleted', 'file_copied', 'file_moved', 'folder_copied', 'folder_moved', 'temporary_file_cleared', 'delivered', 'delivery_refused', 'transfer_rejected', 'receipt'],
   sharing: ['folder_created', 'directory_created', 'directory_shared', 'directory_joined', 'directory_updated', 'member_added', 'member_removed', 'removed_from_directory'],
-  vault: ['vault_created', 'recovery_phrase_created', 'recovery_phrase_replaced', 'recovery_phrase_exported', 'vault_recovered'],
+  vault: ['vault_created', 'recovery_phrase_created', 'recovery_phrase_replaced', 'recovery_phrase_exported', 'vault_recovered', 'receipts_setting'],
 };
 function eventPill(ev) {
   const label = ev.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
   let cls = 'gray';
   if (['pair_failed', 'connection_refused', 'transfer_rejected', 'delivery_refused', 'pair_request_refused'].includes(ev)) cls = 'bad';
-  else if (ev === 'pair_request' || ev === 'vault_recovered' || ev === 'recovery_phrase_replaced') cls = 'alert';
-  else if (['device_trusted', 'vault_created', 'delivered', 'file_kept', 'recovery_phrase_created'].includes(ev)) cls = 'ok';
+  else if (['pair_request', 'vault_recovered', 'recovery_phrase_replaced'].includes(ev)) cls = 'alert';
+  else if (['device_trusted', 'vault_created', 'delivered', 'file_kept', 'recovery_phrase_created', 'receipt'].includes(ev)) cls = 'ok';
   else if (EVENT_GROUPS.sharing.includes(ev) || ev === 'device_removed') cls = 'perm';
   else if (EVENT_GROUPS.files.includes(ev)) cls = 'info';
   return h('span', { class: 'pill ' + cls }, label);
@@ -1009,22 +1339,19 @@ async function viewAudit() {
   const a = await invoke('audit');
   const q = S.search.trim().toLowerCase();
   const rows = a.entries.filter((e) => (auditFilter === 'all' || (EVENT_GROUPS[auditFilter] || []).includes(e.event)) && (!q || e.details.toLowerCase().includes(q) || e.event.includes(q)));
-  const sel = h('select', { class: 'input', id: 'audit-type', onchange: (e) => { auditFilter = e.target.value; render(); } },
+  const sel = h('select', { class: 'input auto', id: 'audit-type', 'aria-label': 'Event type', onchange: (e) => { auditFilter = e.target.value; render(); } },
     [['all', 'All events'], ['connections', 'Connections and pairing'], ['files', 'Files'], ['sharing', 'Sharing'], ['vault', 'Vault and recovery']].map(([v, l]) => h('option', { value: v, selected: auditFilter === v }, l)));
-  const body = [
-    h('div', { class: 'row spread' }, h('div', {}, h('h1', { class: 'title' }, 'Audit history'), h('div', { class: 'sub' }, 'Every connection, share and change. Each entry is encrypted, signed by this computer and chained to the one before.')),
-      h('span', { class: 'pill ' + (a.verified ? 'ok' : 'bad'), style: null }, a.verified ? `Verified · ${a.entries.length} entries` : 'Verification failed')),
+  const body = h('div', { class: 'spage wide' },
+    h('div', { class: 'phead' }, h('div', { class: 'grow' }, h('h1', { class: 'title' }, 'Activity'), h('div', { class: 'sub' }, 'Every connection, share and change. Each entry is encrypted, signed by this computer and chained to the one before.')),
+      h('span', { class: 'pill ' + (a.verified ? 'ok' : 'bad') }, icon(a.verified ? 'shield' : 'alert', 'xs'), a.verified ? `Verified · ${a.entries.length} entries` : 'Verification failed')),
     !a.verified ? h('div', { class: 'banner alert', role: 'alert' }, icon('alert'), 'The audit log failed verification: ', a.error || '', '. Someone may have changed or deleted entries.') : null,
-    h('div', { class: 'filters' },
-      h('div', { class: 'field grow' }, h('label', { class: 'lbl', for: 'audit-search' }, 'Search'), h('input', { class: 'input', id: 'audit-search', type: 'search', placeholder: 'File, device or event', value: S.search, oninput: (e) => { S.search = e.target.value; render(); } })),
-      h('div', { class: 'field' }, h('label', { class: 'lbl', for: 'audit-type' }, 'Event'), sel)),
-    rows.length ? h('table', { class: 't fixed' },
+    h('div', { class: 'row filters' }, searchBox('Search file, device or event', render, 'audit-search'), sel),
+    rows.length ? h('div', { class: 'tablebox' }, h('table', { class: 't fixed' },
       h('colgroup', {}, h('col', { class: 'c-time' }), h('col', { class: 'c-ev' }), h('col', {}), h('col', { class: 'c-seq' })),
       h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Time'), h('th', { scope: 'col' }, 'Event'), h('th', { scope: 'col' }, 'Details'), h('th', { scope: 'col' }, '#'))),
-      h('tbody', {}, rows.map((e) => h('tr', {}, h('td', { class: 'mono muted' }, stamp(e.time)), h('td', {}, eventPill(e.event)), h('td', { class: 'wrap' }, e.details), h('td', { class: 'muted' }, String(e.seq))))))
-      : h('div', { class: 'empty' }, 'No entries match.'),
-  ];
-  return shell(h('span', { class: 'here' }, 'Audit history'), [h('button', { class: 'btn', onclick: () => render() }, 'Refresh')], body);
+      h('tbody', {}, rows.map((e) => h('tr', {}, h('td', { class: 'mono muted' }, stamp(e.time)), h('td', {}, eventPill(e.event)), h('td', { class: 'wrap' }, e.details), h('td', { class: 'muted' }, String(e.seq)))))))
+      : h('div', { class: 'empty' }, 'No entries match.'));
+  return shell(h('span', { class: 'here' }, 'Activity'), [h('button', { class: 'btn', onclick: () => render() }, icon('sync', 'sm'), 'Refresh')], body);
 }
 
 // ---------- live events from the core ----------
@@ -1041,9 +1368,11 @@ function softRefresh() {
       } catch (e) { /* directory gone */ }
       return;
     }
+    if (S.panel) drawNotices();
     if (!document.querySelector('.overlay')) render();
   }, 300);
 }
+T.event.listen('movv-notice', () => softRefresh());
 T.event.listen('movv-event', ({ payload: e }) => {
   switch (e.kind) {
     case 'pair_request':
@@ -1073,7 +1402,7 @@ function bump() {
     if (S.status && S.status.unlocked) lockNow(`Locked after ${lockMinutes} minutes without activity.` + (S.dirty ? ' Unsaved edits were discarded.' : ''));
   }, lockMinutes * 60 * 1000);
 }
-T.event.listen('vault-locked', () => { S.dirty = false; S.editor = null; closeModal(); renderUnlock('Locked from the menu bar.'); });
+T.event.listen('vault-locked', () => { S.dirty = false; S.editor = null; closeModal(); if (S.panel) toggleNotices(false); renderUnlock('Locked from the menu bar.'); });
 ['mousemove', 'keydown', 'mousedown', 'wheel'].forEach((ev) => document.addEventListener(ev, bump, { passive: true }));
 bump();
 
