@@ -103,6 +103,12 @@ never be given); instead **the merge button is the review**, only the maintainer
 get their own GitHub account (a machine user or GitHub App), turn on "require 1 approval" in
 `.github/rulesets/main.json` too.
 
+## Licensing of contributions
+
+movv is under the [Apache License 2.0](LICENSE). By opening a pull request you agree that your
+contribution is offered under the same license (section 5 of the license). Keep the copyright
+lines and [NOTICE](NOTICE) intact, and don't add code you don't have the right to share.
+
 ## Repository settings (maintainer, once)
 
 Agents can't change these, by design.

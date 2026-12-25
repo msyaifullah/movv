@@ -86,6 +86,6 @@ Run `movv --help` for details.
 
 ## Open and checkable
 
-- **Open source** under MIT or Apache-2.0.
+- **Open source** under Apache-2.0. Forks are welcome under their own name ([TRADEMARKS.md](TRADEMARKS.md)).
 - **Tests, lints and a dependency vulnerability check** run on every change.
 - **Release checksums** (`SHA256SUMS`) for every download.
