@@ -150,7 +150,11 @@ personal directories and your shared ones), the items in the middle, and details
 3. **Add** → **Files…** or **A folder from this computer…** (keeps everything inside it), or
    **New** → **Folder** to organise. Click a folder to open it; the path above the list takes you back up.
 4. Files are encrypted, then delivered to members as soon as their computer is online with movv running.
-5. Click a file to see its details: who added it, its signature check, which devices have it,
+5. To delete a directory, open it and choose **⋯ → Delete directory**. If it's shared and you
+   own it, every member's copy is removed when their device next connects. If you're a member,
+   it says **Leave directory**: your copies are removed and the owner is told. To delete a folder,
+   open it and choose **⋯ → Delete folder** (this computer only). My vault can't be deleted.
+6. Click a file to see its details: who added it, its signature check, which devices have it,
    who it's shared with, and its recent activity.
 
 You only need to pair with the directory's owner. If two members haven't paired with each
@@ -255,6 +259,8 @@ movv id                               # this device's ID
 movv serve --pairing                  # stay online, accept pairing for 5 minutes
 movv pair <device-id>                 # ask another device to pair
 movv mkdir Family                     # personal until you share it
+movv rmdir Family --yes               # delete (owner: for everyone) or leave a directory
+movv rmfolder Family Photos/Old       # delete a folder from this device
 movv copy "My vault" Trip Family      # copy a folder (or file) from My vault into Family
 movv copy "My vault" notes.md Family --move
 movv share Family "Priya's laptop" --role editor

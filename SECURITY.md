@@ -85,6 +85,16 @@ any other device are refused before any data is read, and the refusal is logged.
 - 128 bits can't be guessed, so the phrase is safe from brute force. The risk is someone
   getting hold of it: whoever has the words or the file can open the vault.
 
+## Deleting and leaving
+
+- Deleting a file, folder or directory removes its per-file keys from the encrypted state and its
+  encrypted blobs from disk (crypto-shredding).
+- When the owner deletes a shared directory, each member gets a membership update without
+  themselves in it, and their movv removes the directory and its copies. A member who leaves
+  removes their copies and tells the owner, who takes them off the list. Until the owner has been
+  told (up to 30 days), the member's movv ignores updates that would add it back.
+- As with removing a member, a modified client could keep copies it already received.
+
 ## Receipts and notifications
 
 - When a device opens a file someone else added (in the editor, a preview, `movv cat`) or saves a

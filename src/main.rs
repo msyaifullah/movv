@@ -117,6 +117,14 @@ enum Cmd {
     Keep { dir: String, name: String },
     /// Delete a file from this device
     Rm { dir: String, name: String },
+    /// Delete a directory (the owner deletes it for everyone; a member leaves it)
+    Rmdir {
+        dir: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Delete a folder and everything in it from this device
+    Rmfolder { dir: String, folder: String },
     /// Deliver queued files and directory updates now
     Sync,
     /// Show the audit history (verifies signatures and the hash chain)
@@ -468,6 +476,22 @@ async fn run() -> Result<()> {
             let f = v.find_path(&d, &name)?;
             v.keep_file(&f)?;
             println!("Kept. It won't expire.");
+        }
+        Cmd::Rmdir { dir, yes } => {
+            let mut v = open()?;
+            let d = v.find_dir(&dir)?;
+            let x = v.state.dirs[&d].clone();
+            let n = v.state.files.values().filter(|f| f.dir == d).count();
+            let what = if x.kind == DirKind::Shared && x.owner != v.me() { "Leave" } else { "Delete" };
+            ensure!(yes, "{what} '{}' and remove its {n} file(s) from this device? Run again with --yes to confirm.", x.name);
+            v.delete_dir(&d)?;
+            println!("{}", if what == "Leave" { "Left. The owner is told on the next sync." } else if x.kind == DirKind::Shared { "Deleted. Members remove their copies on the next sync." } else { "Deleted." });
+        }
+        Cmd::Rmfolder { dir, folder } => {
+            let mut v = open()?;
+            let d = v.find_dir(&dir)?;
+            let n = v.delete_folder(&d, &folder)?;
+            println!("Deleted the folder and {n} file(s) from this device.");
         }
         Cmd::Rm { dir, name } => {
             let mut v = open()?;

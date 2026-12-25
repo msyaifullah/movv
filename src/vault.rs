@@ -243,12 +243,20 @@ pub enum Outgoing {
     File { peer: String, file: String },
     /// "I opened / saved a copy of your file", for the file's author.
     Receipt { peer: String, receipt: Receipt },
+    /// From the owner: this directory was deleted, so remove your copy.
+    DirGone { peer: String, dir: String, name: String },
+    /// From a member to the owner: I left this directory.
+    Leave { peer: String, dir: String },
 }
 
 impl Outgoing {
     pub fn peer(&self) -> &str {
         match self {
-            Outgoing::Invite { peer, .. } | Outgoing::File { peer, .. } | Outgoing::Receipt { peer, .. } => peer,
+            Outgoing::Invite { peer, .. }
+            | Outgoing::File { peer, .. }
+            | Outgoing::Receipt { peer, .. }
+            | Outgoing::DirGone { peer, .. }
+            | Outgoing::Leave { peer, .. } => peer,
         }
     }
 }
@@ -359,6 +367,9 @@ pub struct State {
     /// When this device last sent a receipt for a file ("file:kind" → time), to avoid repeats.
     #[serde(default)]
     pub receipts_sent: BTreeMap<String, u64>,
+    /// Shared directories this device left, until the owner has been told (no quiet re-joining).
+    #[serde(default)]
+    pub left_dirs: BTreeMap<String, u64>,
 }
 
 impl Drop for State {
@@ -601,6 +612,7 @@ impl Vault {
             notices: Vec::new(),
             notice_seq: 0,
             receipts_sent: BTreeMap::new(),
+            left_dirs: BTreeMap::new(),
         };
         let mut v = Vault { home: home.to_path_buf(), key: data_key, state, _lock: lock, on_notice: None };
         write_header(home, &header)?;
@@ -880,6 +892,9 @@ impl Vault {
             ensure!(existing.owner == sender, "directory owner mismatch");
             ensure!(existing.kind == DirKind::Shared, "invalid directory");
         }
+        if self.state.left_dirs.get(dir_id).is_some_and(|t| now() < t + 30 * 86_400) && members.contains_key(&me) {
+            return Ok(()); // we left it; the owner hasn't processed that yet
+        }
         if !members.contains_key(&me) {
             // We were removed: drop the directory and its local copies.
             if self.state.dirs.remove(dir_id).is_some() {
@@ -907,6 +922,68 @@ impl Vault {
         let ev = if is_new { "directory_joined" } else { "directory_updated" };
         self.audit(ev, format!("{name} from {}", self.device_label(sender)))?;
         self.save()
+    }
+
+    /// Delete a directory from this device. The owner of a shared directory removes it for every
+    /// member; a member leaves it instead. "My vault" can't be deleted.
+    pub fn delete_dir(&mut self, dir: &str) -> Result<()> {
+        ensure!(dir != self.state.main_dir, "My vault can't be deleted");
+        let d = self.state.dirs.get(dir).cloned().ok_or_else(|| anyhow!("unknown directory"))?;
+        let me = self.me();
+        let ids: Vec<String> = self.state.files.iter().filter(|(_, f)| f.dir == dir).map(|(k, _)| k.clone()).collect();
+        for id in &ids {
+            self.delete_file_inner(id)?;
+            self.state.partials.remove(id);
+        }
+        self.state.outbox.retain(|o| !matches!(o, Outgoing::Invite { dir: x, .. } if x == dir));
+        self.state.dirs.remove(dir);
+        if d.kind == DirKind::Shared && d.owner == me {
+            for m in d.members.keys().filter(|m| **m != me) {
+                self.queue(Outgoing::DirGone { peer: m.clone(), dir: dir.to_string(), name: d.name.clone() });
+            }
+            self.audit("directory_deleted", format!("{} with {} file(s), for every member", d.name, ids.len()))?;
+        } else if d.kind == DirKind::Shared {
+            self.state.left_dirs.insert(dir.to_string(), now());
+            self.queue(Outgoing::Leave { peer: d.owner.clone(), dir: dir.to_string() });
+            self.audit("directory_left", format!("{} ({} local copies removed)", d.name, ids.len()))?;
+        } else {
+            self.audit("directory_deleted", format!("{} with {} file(s)", d.name, ids.len()))?;
+        }
+        self.save()
+    }
+
+    /// A member told the owner they left.
+    pub fn receive_leave(&mut self, sender: &str, dir: &str) -> Result<()> {
+        let me = self.me();
+        let Some(d) = self.state.dirs.get_mut(dir) else { return Ok(()) };
+        ensure!(d.owner == me, "only the owner handles members leaving");
+        if d.members.remove(sender).is_none() {
+            return Ok(());
+        }
+        let name = d.name.clone();
+        self.state.outbox.retain(|o| !(o.peer() == sender && matches!(o, Outgoing::File { .. } | Outgoing::Invite { .. })));
+        self.queue_invite_to_all(dir);
+        let who = self.person(sender);
+        self.audit("member_left", format!("{who} left {name}"))?;
+        self.notice("changed", format!("{who} left {name}"), name.clone(), None, Some(dir.to_string()));
+        self.save()
+    }
+
+    /// Delete a folder and everything in it from this device.
+    pub fn delete_folder(&mut self, dir: &str, folder: &str) -> Result<usize> {
+        self.require_write(dir)?;
+        let folder = valid_folder(folder)?;
+        ensure!(!folder.is_empty(), "choose a folder");
+        let inside = |f: &str| f == folder || f.starts_with(&format!("{folder}/"));
+        let ids: Vec<String> = self.state.files.iter().filter(|(_, f)| f.dir == dir && inside(&f.folder)).map(|(k, _)| k.clone()).collect();
+        for id in &ids {
+            self.delete_file_inner(id)?;
+        }
+        self.state.dirs.get_mut(dir).ok_or_else(|| anyhow!("unknown directory"))?.folders.retain(|f| !inside(f));
+        let dname = self.state.dirs[dir].name.clone();
+        self.audit("folder_deleted", format!("{folder} in {dname} with {} file(s) (this device only)", ids.len()))?;
+        self.save()?;
+        Ok(ids.len())
     }
 
     pub fn role_of(&self, dir: &str, device: &str) -> Option<Role> {
@@ -2371,6 +2448,68 @@ mod tests {
         drop(a);
         let a = Vault::unlock(&home, PW).unwrap();
         assert!(a.state.notices.len() >= 3 && !a.state.settings.notices.send_receipts);
+    }
+
+
+    #[test]
+    fn delete_and_leave_directories_and_folders() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = Vault::init(&d.path().join("a"), PW, "Ravi").unwrap();
+        let mut b = Vault::init(&d.path().join("b"), PW, "Nani").unwrap();
+        let (am, bm) = (a.me(), b.me());
+        a.trust(&bm, "Nani").unwrap();
+        b.trust(&am, "Ravi").unwrap();
+        let main = a.state.main_dir.clone();
+        assert!(a.delete_dir(&main).is_err(), "My vault stays");
+
+        // Personal directory: gone with its files and keys.
+        let p = a.create_dir("Scratch").unwrap();
+        let pf = a.create_text_file(&p, "", "x.txt", "x").unwrap();
+        a.delete_dir(&p).unwrap();
+        assert!(!a.state.dirs.contains_key(&p) && !a.state.files.contains_key(&pf));
+        assert!(!d.path().join("a/blobs").join(&pf).exists());
+
+        // Folder: its files and empty sub-folders go; the rest stays.
+        let fam = a.create_dir("Family").unwrap();
+        a.create_folder(&fam, "Trip/Empty").unwrap();
+        let t1 = a.create_text_file(&fam, "Trip", "plan.md", "p").unwrap();
+        let keep = a.create_text_file(&fam, "", "keep.md", "k").unwrap();
+        assert_eq!(a.delete_folder(&fam, "Trip").unwrap(), 1);
+        assert!(!a.state.files.contains_key(&t1) && a.state.files.contains_key(&keep));
+        assert!(a.folders(&fam).iter().all(|f| !f.starts_with("Trip")));
+
+        // Shared: a member leaves; the owner is told and drops them.
+        a.add_member(&fam, &bm, Role::Viewer).unwrap();
+        let dd = a.state.dirs[&fam].clone();
+        b.apply_invite(&am, &fam, &dd.name, &dd.owner, dd.members.clone()).unwrap();
+        b.receive_file(&am, &a.outgoing(&keep, &bm).unwrap(), &b"k"[..]).unwrap();
+        b.delete_dir(&fam).unwrap();
+        assert!(!b.state.dirs.contains_key(&fam) && !b.state.files.contains_key(&keep));
+        assert!(b.state.outbox.iter().any(|o| matches!(o, Outgoing::Leave { peer, dir } if *peer == am && *dir == fam)));
+        b.apply_invite(&am, &fam, &dd.name, &dd.owner, dd.members.clone()).unwrap();
+        assert!(!b.state.dirs.contains_key(&fam), "no quiet re-joining after leaving");
+        a.receive_leave(&bm, &fam).unwrap();
+        assert!(!a.state.dirs[&fam].members.contains_key(&bm));
+        assert!(a.receive_leave(&bm, &main).is_ok(), "unknown or personal leave is ignored");
+
+        // Shared, owner deletes: every member is told to remove its copy.
+        a.add_member(&fam, &bm, Role::Viewer).unwrap();
+        b.state.left_dirs.clear();
+        let dd = a.state.dirs[&fam].clone();
+        b.apply_invite(&am, &fam, &dd.name, &dd.owner, dd.members.clone()).unwrap();
+        a.delete_dir(&fam).unwrap();
+        assert!(!a.state.dirs.contains_key(&fam) && !a.state.files.contains_key(&keep));
+        assert!(a.state.outbox.iter().any(|o| matches!(o, Outgoing::DirGone { peer, .. } if *peer == bm)));
+        assert!(!a.state.outbox.iter().any(|o| matches!(o, Outgoing::Invite { dir, .. } | Outgoing::File { peer: dir, .. } if *dir == fam)));
+        // What the member receives: a list without them, which removes the directory.
+        let mut only = BTreeMap::new();
+        only.insert(am.clone(), Role::Owner);
+        b.apply_invite(&am, &fam, "Family", &am, only).unwrap();
+        assert!(!b.state.dirs.contains_key(&fam));
+        let events: Vec<String> = a.audit_entries().unwrap().into_iter().map(|e| e.event).collect();
+        for e in ["directory_deleted", "folder_deleted", "member_left"] {
+            assert!(events.iter().any(|x| x == e), "{e} audited");
+        }
     }
 
 }

@@ -760,6 +760,16 @@ fn delete_file(state: State<'_, App>, file: String) -> Res<()> {
 }
 
 #[tauri::command]
+fn delete_dir(state: State<'_, App>, dir: String) -> Res<()> {
+    with(&state, |v| v.delete_dir(&dir))
+}
+
+#[tauri::command]
+fn delete_folder(state: State<'_, App>, dir: String, folder: String) -> Res<usize> {
+    with(&state, |v| v.delete_folder(&dir, &folder))
+}
+
+#[tauri::command]
 fn share(state: State<'_, App>, dir: String, device: String, role: String) -> Res<()> {
     with(&state, |v| v.add_member(&dir, &device, role.parse()?))
 }
@@ -907,7 +917,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            status, init, unlock, lock, recovery_begin, recovery_save, recovery_export, recovery_cancel, recover, targets, copy_item, notices, mark_read, clear_notices, get_notice_prefs, set_notice_prefs, all_files, file_activity, copy_secret, home, dir, create_dir, add_files, add_folder, create_folder, export_file, get_settings, set_settings, create_text, read_text, save_text, keep_file, delete_file, share, unshare,
+            status, init, unlock, lock, recovery_begin, recovery_save, recovery_export, recovery_cancel, recover, targets, copy_item, notices, mark_read, clear_notices, get_notice_prefs, set_notice_prefs, all_files, file_activity, copy_secret, delete_dir, delete_folder, home, dir, create_dir, add_files, add_folder, create_folder, export_file, get_settings, set_settings, create_text, read_text, save_text, keep_file, delete_file, share, unshare,
             devices, untrust, open_pairing, close_pairing, pair_start, pair_code, pair_cancel, audit, sync_now
         ])
         .run(tauri::generate_context!())

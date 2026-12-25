@@ -346,6 +346,8 @@ enum Xfer {
     File(Incoming),
     /// A signed "opened" / "saved a copy" receipt for the file's author.
     Receipt(Receipt),
+    /// A member leaving a shared directory (sent to its owner).
+    Leave { dir: String },
 }
 
 /// The receiver's answer to a file offer.
@@ -442,6 +444,7 @@ impl XferHandler {
                     lock(&self.vault).apply_invite_named(&peer, &dir, &name, &owner, members, names).map(|_| true)
                 }
                 Xfer::Receipt(r) => lock(&self.vault).receive_receipt(&peer, r).map(|_| true),
+                Xfer::Leave { dir } => lock(&self.vault).receive_leave(&peer, &dir).map(|_| true),
                 Xfer::File(inc) => {
                     if !self.active.lock().unwrap().insert(inc.file.clone()) {
                         write_msg(&mut send, &Reply::Busy).await?;
@@ -529,6 +532,18 @@ async fn send_item(v: &Shared, conn: &Connection, peer: &str, item: &Outgoing) -
             write_msg(&mut send, &Xfer::Receipt(receipt.clone())).await?;
             send.finish()?;
         }
+        Outgoing::DirGone { dir, name, .. } => {
+            // A membership list without the member: every movv version removes its copy.
+            let me = lock(v).me();
+            let mut members = BTreeMap::new();
+            members.insert(me.clone(), Role::Owner);
+            write_msg(&mut send, &Xfer::Invite { dir: dir.clone(), name: name.clone(), owner: me, members, names: BTreeMap::new() }).await?;
+            send.finish()?;
+        }
+        Outgoing::Leave { dir, .. } => {
+            write_msg(&mut send, &Xfer::Leave { dir: dir.clone() }).await?;
+            send.finish()?;
+        }
         Outgoing::File { file, .. } => {
             let Some(inc) = lock(v).outgoing(file, peer) else { return Ok(Sent::Gone) };
             write_msg(&mut send, &Xfer::File(inc)).await?;
@@ -573,7 +588,7 @@ async fn sync_peer(v: &Shared, ep: &Endpoint, peer: &str) -> Result<usize> {
         let outcome = match send_item(v, &conn, peer, &item).await {
             Ok(o) => o,
             // A receipt that fails (for example, the other device runs an older movv) is dropped.
-            Err(_) if matches!(item, Outgoing::Receipt { .. }) => {
+            Err(_) if matches!(item, Outgoing::Receipt { .. } | Outgoing::Leave { .. }) => {
                 let mut g = lock(v);
                 g.state.outbox.retain(|o| o != &item);
                 g.save()?;
@@ -593,9 +608,17 @@ async fn sync_peer(v: &Shared, ep: &Endpoint, peer: &str) -> Result<usize> {
                 .map(|f| format!("{} in {}", crate::vault::join_folder(&f.folder, &f.name), g.state.dirs.get(&f.dir).map(|d| d.name.as_str()).unwrap_or("?")))
                 .unwrap_or_default(),
             Outgoing::Receipt { receipt, .. } => format!("receipt for {}", g.state.files.get(&receipt.file).map(|f| f.name.clone()).unwrap_or_default()),
+            Outgoing::DirGone { name, .. } => format!("removal of {name}"),
+            Outgoing::Leave { .. } => "leave notice".into(),
         };
         match outcome {
             Sent::Delivered if matches!(item, Outgoing::Receipt { .. }) => g.save()?,
+            Sent::Delivered if matches!(item, Outgoing::Leave { .. }) => {
+                if let Outgoing::Leave { dir, .. } = &item {
+                    g.state.left_dirs.remove(dir);
+                }
+                g.save()?
+            }
             Sent::Delivered => {
                 n += 1;
                 if let Outgoing::File { file, .. } = &item {

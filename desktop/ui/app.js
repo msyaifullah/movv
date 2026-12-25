@@ -17,7 +17,7 @@ function h(tag, attrs, ...kids) {
     else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v); // CSSOM: allowed by the strict CSP
     else el.setAttribute(k, v === true ? '' : v);
   }
-  for (const kid of kids.flat()) {
+  for (const kid of kids.flat(Infinity)) {
     if (kid === null || kid === undefined || kid === false) continue;
     el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   }
@@ -1037,14 +1037,38 @@ function dirDetail(d) {
       kv('Your role', roleName[d.role] || '—'), kv('Stored', 'Encrypted on this computer'), kv('Syncs with', d.personal ? 'Nobody' : `${others.length} device${others.length === 1 ? '' : 's'}`))),
     h('section', { class: 'card tipcard', 'aria-label': 'Tip' }, h('div', { class: 'dempty sm' }, emblem(), h('div', { class: 'des' }, 'Select an item to see who has it, its signature and its history.')))));
   return h('section', { class: 'detail', 'aria-label': `About ${d.name}` },
-    detailHead(t, d.name, kindLine(d), [canShare ? h('button', { class: 'btn primary', onclick: () => shareModal(d) }, icon('users', 'sm'), d.personal ? 'Share directory' : 'Add a device') : null]),
+    detailHead(t, d.name, kindLine(d), [canShare ? h('button', { class: 'btn primary', onclick: () => shareModal(d) }, icon('users', 'sm'), d.personal ? 'Share directory' : 'Add a device') : null,
+      d.is_main ? null : menuButton('', 'more', [dirDeleteItem(d)], false, false, 'More actions')]),
     h('div', { class: 'dbody' }, body));
+}
+function dirDeleteItem(d) {
+  const leaving = !d.personal && d.role !== 'owner';
+  const n = d.files.length + d.subfolders.length;
+  const others = d.members.filter((m) => !m.is_me).length;
+  return { label: leaving ? 'Leave directory' : 'Delete directory', icon: 'trash', onclick: async () => {
+    const ok = await confirmModal(leaving
+      ? { title: `Leave “${d.name}”?`, body: 'Your copies of its files are removed from this computer and their keys destroyed. The owner is told, and you stop getting updates. They can add you again later.', ok: 'Leave directory', danger: true }
+      : !d.personal && others
+        ? { title: `Delete “${d.name}” for everyone?`, body: `It’s removed from this computer now, and each of the ${others} other device${others === 1 ? '' : 's'} removes its copy when it next connects. This can’t be undone. Copies someone saved outside movv aren’t affected.`, ok: 'Delete for everyone', danger: true }
+        : { title: `Delete “${d.name}”?`, body: `It and everything in it are removed from this computer and their keys destroyed. This can’t be undone.`, ok: 'Delete directory', danger: true });
+    if (!ok) return;
+    try { await invoke('delete_dir', { dir: d.id }); toast(leaving ? `Left ${d.name}.` : `Deleted ${d.name}.`); S.route = { view: 'dir', id: mainDirId() }; } catch (e) { fail(e); }
+    render();
+  } };
 }
 function folderDetail(d) {
   const n = d.files.length + d.subfolders.length;
+  const canWrite = d.role === 'owner' || d.role === 'editor';
   return h('section', { class: 'detail', 'aria-label': `About ${folderName(d.folder)}` },
     detailHead(tile('folder', 'xl'), folderName(d.folder), `Folder in ${d.name} · ${n} item${n === 1 ? '' : 's'}`,
-      [h('button', { class: 'btn primary', onclick: () => shareItemModal(d, { kind: 'folder', path: d.folder, name: folderName(d.folder) }) }, icon('send', 'sm'), 'Share folder')]),
+      [h('button', { class: 'btn primary', onclick: () => shareItemModal(d, { kind: 'folder', path: d.folder, name: folderName(d.folder) }) }, icon('send', 'sm'), 'Share folder'),
+        canWrite ? menuButton('', 'more', [{ label: 'Delete folder', icon: 'trash', onclick: async () => {
+          const name = folderName(d.folder);
+          const ok = await confirmModal({ title: `Delete “${name}”?`, body: n ? `The folder and its ${n} item${n === 1 ? '' : 's'} are removed from this computer and their keys destroyed. Copies on other devices are not affected.` : 'The empty folder is removed.', ok: 'Delete folder', danger: true });
+          if (!ok) return;
+          try { await invoke('delete_folder', { dir: d.id, folder: d.folder }); toast(`Deleted ${name}.`); S.route = { view: 'dir', id: d.id, folder: d.folder.split('/').slice(0, -1).join('/') }; } catch (e) { fail(e); }
+          render();
+        } }], false, false, 'More actions') : null]),
     h('div', { class: 'dbody' }, h('div', { class: 'dempty' }, emblem('lg'), h('div', { class: 'det' }, 'Select an item'), h('div', { class: 'des' }, 'Or share the whole folder: a separate encrypted copy goes to the devices you choose.'))));
 }
 
@@ -1321,7 +1345,7 @@ async function viewSettings() {
 const EVENT_GROUPS = {
   connections: ['pair_request', 'pair_request_refused', 'pair_failed', 'device_trusted', 'device_removed', 'connection_refused'],
   files: ['file_added', 'file_created', 'file_edited', 'file_updated', 'file_received', 'file_exported', 'file_kept', 'file_deleted', 'file_copied', 'file_moved', 'folder_copied', 'folder_moved', 'temporary_file_cleared', 'delivered', 'delivery_refused', 'transfer_rejected', 'receipt'],
-  sharing: ['folder_created', 'directory_created', 'directory_shared', 'directory_joined', 'directory_updated', 'member_added', 'member_removed', 'removed_from_directory'],
+  sharing: ['folder_created', 'folder_deleted', 'directory_created', 'directory_shared', 'directory_joined', 'directory_updated', 'directory_deleted', 'directory_left', 'member_added', 'member_removed', 'member_left', 'removed_from_directory'],
   vault: ['vault_created', 'recovery_phrase_created', 'recovery_phrase_replaced', 'recovery_phrase_exported', 'vault_recovered', 'receipts_setting'],
 };
 function eventPill(ev) {
